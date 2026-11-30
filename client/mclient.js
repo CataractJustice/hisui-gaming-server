@@ -87,11 +87,20 @@ class MClient {
 
 	get ws() { return this.#wsConnection; }
 
+	// Room the receiver is in, written at the end of connect/inmap/disconnect
+	// packets and data packets. The packets can reach a client after it already
+	// moved to another room: the client compares this with its current room and
+	// ignores the ones meant for the room it left.
+	get #mapId() {
+		return this.#map ? this.#map.id : 0;
+	}
+
 	sendConnectPacket(client) {
 		let buffer = new BufferBuilder();
 		buffer.addUint8Array([PacketType.connect]);
 		const accountId = client.accountId ? BigInt(client.accountId) : BigInt(0);
 		buffer.addUint64Array([accountId]);
+		buffer.addUint32Array([this.#mapId]);
 		this.ws.send(buffer.get());
 		LogHelper.log(`Outgoing connect: client ${this.connectionId}, accountId=${accountId}, data: ${buffer.get().toString("hex")}`)
 	}
@@ -101,6 +110,7 @@ class MClient {
 		buffer.addUint8Array([PacketType.inmap]);
 		const accountId = client.accountId ? BigInt(client.accountId) : BigInt(0);
 		buffer.addUint64Array([accountId]);
+		buffer.addUint32Array([this.#mapId]);
 		this.ws.send(buffer.get());
 		LogHelper.log(`Outgoing in map: client ${this.connectionId}, accountId=${accountId}, data: ${buffer.get().toString("hex")}`)
 	}
@@ -111,7 +121,7 @@ class MClient {
 		buffer.addUint8Array([PacketType.mdata, mdataSlot.scope]);
 		const ownerAccountId = mdataSlot.owner.accountId ? BigInt(mdataSlot.owner.accountId) : BigInt(0);
 		buffer.addUint64Array([ownerAccountId]);
-		buffer.addUint32Array([this.#map ? this.#map.id : 0]);
+		buffer.addUint32Array([this.#mapId]);
 		buffer.addUint16Array([mdataSlot.slot]);
 		buffer.addBuffer(mdataSlot.blob);
 		this.ws.send(buffer.get());
@@ -142,6 +152,7 @@ class MClient {
 		buffer.addUint8Array([PacketType.disconnect]);
 		const accountId = client.accountId ? BigInt(client.accountId) : BigInt(0);
 		buffer.addUint64Array([accountId]);
+		buffer.addUint32Array([this.#mapId]);
 		this.ws.send(buffer.get());
 		LogHelper.log(`Outgoing disconnect: client ${this.connectionId}, accountId=${accountId}, data: ${buffer.get().toString("hex")}`)
 	}
