@@ -52,36 +52,68 @@ function getSubtypePackets(client, subtype) {
 	return client.sent.filter(packet => packet.slot === NPC_SYNC_SLOT && packet.blob[0] === subtype);
 }
 
-test("elects the first map client, relays binary state, and transfers control", () => {
+function availabilityPacket(available) {
+	return Buffer.from([3, available ? 1 : 0]);
+}
+
+function capabilitiesPacket(eventId, capabilities) {
+	const packet = Buffer.alloc(4);
+	packet.writeUInt8(4, 0);
+	packet.writeUInt16LE(eventId, 1);
+	packet.writeUInt8(capabilities, 3);
+	return packet;
+}
+
+function advertise(npcSync, client, eventIds, capabilities = 3) {
+	npcSync.processPacket(client, availabilityPacket(true));
+	for (const eventId of eventIds) {
+		npcSync.processPacket(client, capabilitiesPacket(eventId, capabilities));
+	}
+}
+
+function eventOwner(npcSync, eventId, channel = 0) {
+	return npcSync.owners.get(`${eventId}:${channel}`) || null;
+}
+
+test("balances event ownership and relays state only from the assigned controller", () => {
 	const first = makeClient(10);
 	const second = makeClient(11);
 	const mapServer = { id: 23, clients: { 10: first } };
 	const npcSync = new NpcSyncModule(mapServer);
 
 	npcSync.clientJoined(first);
-	assert.equal(getSubtypePackets(first, 0).at(-1).blob.readUInt32LE(1), 10);
-	assert.equal(getSubtypePackets(first, 0).at(-1).forceEcho, true);
-
 	mapServer.clients[11] = second;
 	npcSync.clientJoined(second);
-	assert.equal(getSubtypePackets(second, 0).at(-1).blob.readUInt32LE(1), 10);
+	advertise(npcSync, first, [4, 5, 6, 7]);
+	advertise(npcSync, second, [4, 5, 6, 7]);
 
-	npcSync.processPacket(second, makePosition(4, 1));
-	assert.equal(getSubtypePackets(first, 2).length, 0);
+	const firstOwned = [4, 5, 6, 7].filter(eventId => eventOwner(npcSync, eventId) === first);
+	const secondOwned = [4, 5, 6, 7].filter(eventId => eventOwner(npcSync, eventId) === second);
+	assert.equal(firstOwned.length, 2);
+	assert.equal(secondOwned.length, 2);
+
+	const positionOwner = eventOwner(npcSync, 4);
+	const otherClient = positionOwner === first ? second : first;
+	npcSync.processPacket(otherClient, makePosition(4, 1));
+	assert.equal(getSubtypePackets(positionOwner, 2).length, 0);
 
 	const update = makePosition(4, 2, 0);
-	npcSync.processPacket(first, update);
-	assert.deepEqual(getSubtypePackets(second, 2).at(-1).blob, update);
+	npcSync.processPacket(positionOwner, update);
+	assert.deepEqual(getSubtypePackets(otherClient, 2).at(-1).blob, update);
 
 	const late = makeClient(12);
 	mapServer.clients[12] = late;
 	npcSync.clientJoined(late);
 	assert.deepEqual(getSubtypePackets(late, 2).at(-1).blob, update);
+	assert.ok(getSubtypePackets(late, 0).some(packet =>
+		packet.blob.readUInt16LE(1) === 4 && packet.blob.readUInt8(3) === 0
+		&& packet.blob.readUInt32LE(4) === positionOwner.connectionId));
 
 	delete mapServer.clients[10];
 	npcSync.clientLeft(first);
-	assert.equal(getSubtypePackets(second, 0).at(-1).blob.readUInt32LE(1), 11);
-	assert.deepEqual(getSubtypePackets(second, 2).at(-1).blob, update);
+	assert.equal(eventOwner(npcSync, 4), second);
+	assert.ok(getSubtypePackets(second, 2).some(packet => packet.forceEcho
+		&& packet.blob.equals(update)));
 });
 
 test("clears retained NPC state when the last map client leaves", () => {
@@ -90,6 +122,7 @@ test("clears retained NPC state when the last map client leaves", () => {
 	const npcSync = new NpcSyncModule(mapServer);
 
 	npcSync.clientJoined(client);
+	advertise(npcSync, client, [1]);
 	npcSync.processPacket(client, makeSprite(1, "Npc"));
 	delete mapServer.clients[12];
 	npcSync.clientLeft(client);
@@ -100,33 +133,55 @@ test("clears retained NPC state when the last map client leaves", () => {
 	assert.equal(getSubtypePackets(mapServer.clients[13], 2).length, 0);
 });
 
-test("transfers control when the current controller relinquishes it", () => {
+test("menu availability releases controls and returning clients rejoin the balance", () => {
 	const first = makeClient(20);
 	const second = makeClient(21);
 	const mapServer = { id: 5, clients: { 20: first, 21: second } };
 	const npcSync = new NpcSyncModule(mapServer);
 	npcSync.clientJoined(first);
 	npcSync.clientJoined(second);
+	advertise(npcSync, first, [1, 2, 3, 4]);
+	advertise(npcSync, second, [1, 2, 3, 4]);
 
-	npcSync.processPacket(first, Buffer.from([3]));
+	npcSync.processPacket(first, availabilityPacket(false));
+	for (const eventId of [1, 2, 3, 4]) {
+		assert.equal(eventOwner(npcSync, eventId), second);
+	}
 
-	assert.equal(npcSync.owner, second);
-	assert.equal(getSubtypePackets(first, 0).at(-1).blob.readUInt32LE(1), 21);
-	assert.equal(getSubtypePackets(second, 0).at(-1).blob.readUInt32LE(1), 21);
+	advertise(npcSync, first, [1, 2, 3, 4]);
+	const firstOwned = [1, 2, 3, 4].filter(eventId => eventOwner(npcSync, eventId) === first);
+	const secondOwned = [1, 2, 3, 4].filter(eventId => eventOwner(npcSync, eventId) === second);
+	assert.equal(firstOwned.length, 2);
+	assert.equal(secondOwned.length, 2);
 });
 
-test("a map client can claim control again when no controller is assigned", () => {
-	const client = makeClient(22);
-	const mapServer = { id: 5, clients: { 22: client } };
+test("dropping position eligibility reassigns only movement control", () => {
+	const first = makeClient(30);
+	const second = makeClient(31);
+	const mapServer = { id: 6, clients: { 30: first, 31: second } };
 	const npcSync = new NpcSyncModule(mapServer);
-	npcSync.clientJoined(client);
+	npcSync.clientJoined(first);
+	npcSync.clientJoined(second);
+	advertise(npcSync, first, [7]);
+	advertise(npcSync, second, [7]);
 
-	npcSync.processPacket(client, Buffer.from([3]));
-	assert.equal(npcSync.owner, null);
-	npcSync.processPacket(client, Buffer.from([4]));
+	const previousPositionOwner = eventOwner(npcSync, 7, 0);
+	const previousMetadataOwner = eventOwner(npcSync, 7, 1);
+	const newPositionOwner = previousPositionOwner === first ? second : first;
+	npcSync.processPacket(previousPositionOwner, capabilitiesPacket(7, 2));
 
-	assert.equal(npcSync.owner, client);
-	assert.equal(getSubtypePackets(client, 0).at(-1).blob.readUInt32LE(1), 22);
+	assert.equal(eventOwner(npcSync, 7, 0), newPositionOwner);
+	assert.equal(eventOwner(npcSync, 7, 1), previousMetadataOwner);
+
+	const rejectedUpdate = makePosition(7, 10);
+	npcSync.processPacket(previousPositionOwner, rejectedUpdate);
+	assert.equal(getSubtypePackets(newPositionOwner, 2).length, 0);
+	const sprite = makeSprite(7, "Npc");
+	npcSync.processPacket(previousMetadataOwner, sprite);
+	assert.deepEqual(getSubtypePackets(newPositionOwner, 2).at(-1).blob, sprite);
+	const update = makePosition(7, 11);
+	npcSync.processPacket(newPositionOwner, update);
+	assert.deepEqual(getSubtypePackets(previousPositionOwner, 2).at(-1).blob, update);
 });
 
 test("rejects malformed binary fields with diagnostic detail", () => {
@@ -139,6 +194,7 @@ test("rejects malformed binary fields with diagnostic detail", () => {
 
 	try {
 		npcSync.clientJoined(client);
+		advertise(npcSync, client, [6], 1);
 		npcSync.processPacket(client, makePosition(6, 1, 8));
 	} finally {
 		LogHelper.warn = originalWarn;
@@ -168,6 +224,8 @@ test("preprocesses NPC slot traffic from ordinary datapackets", () => {
 	mapServer.clients[recipient.connectionId] = recipient;
 	mapServer.npcSync.clientJoined(owner);
 	mapServer.npcSync.clientJoined(recipient);
+	advertise(mapServer.npcSync, owner, [3]);
+	advertise(mapServer.npcSync, recipient, [3]);
 
 	const state = makePosition(3, 22);
 	const packet = Buffer.alloc(3 + state.length);
@@ -187,6 +245,9 @@ test("removes an empty map server so re-entry starts with fresh state", () => {
 	client.mdata = { getFull: () => [] };
 	mapServer.connectClient(client);
 	assert.equal(gameServer.mapservers[17], mapServer);
+	advertise(mapServer.npcSync, client, [1]);
+	mapServer.npcSync.processPacket(client, makePosition(1, 8));
+	assert.equal(mapServer.npcSync.states.size, 1);
 
 	mapServer.disconnectClient(client);
 	assert.equal(gameServer.mapservers[17], undefined);

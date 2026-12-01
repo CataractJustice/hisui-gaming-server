@@ -216,11 +216,16 @@ binary message subtype:
 
 |Subtype|Value|Payload after subtype|
 |---|---:|---|
-|Owner|0|UInt32LE controller connection id (0 means none)|
+|Event owner|0|UInt16LE event id, UInt8 control channel, UInt32LE controller connection id (0 means none)|
 |Client id|1|UInt32LE unique connection id; delivered with direct scope|
 |State|2|UInt16LE event id, UInt8 state type, then type-specific bytes|
-|Release|3|No further payload; current controller yields control to the next map client|
-|Claim|4|No further payload; a map client requests control when no controller is assigned|
+|Availability|3|UInt8 boolean; false while outside the active map scene|
+|Event capabilities|4|UInt16LE event id, UInt8 capability bitmask (position=1, sprite/activity=2)|
+
+Control channels are position (0) and metadata (1). The server balances each
+channel's event assignments across available clients that report the matching
+capability. Clients update availability when leaving or returning to the map
+scene, and report capability changes when event settings or move types change.
 
 State types are position (0), sprite (1), and activity (2). Position contains
 UInt16LE x and y, UInt8 direction, facing, and jumping, followed by UInt16LE
@@ -231,9 +236,10 @@ length, followed by the name bytes (at most 128 bytes). Activity contains one
 UInt8 boolean. Boolean fields must be 0 or 1. All integer fields are
 little-endian.
 
-The first client to join a map becomes its NPC controller. If it leaves,
-control passes to the next client in that map. The server clears retained NPC
-states when the map becomes empty. NPC synchronization is enabled by
+NPC control is assigned per event and distributed as evenly as the reported
+capabilities allow. A client entering a menu relinquishes its assignments;
+when it returns to the map, the server includes it in the balance again. The
+server clears retained NPC states when the map becomes empty. NPC synchronization is enabled by
 `rules.npcSync.enabled`; `rules.npcSync.maxStateSize` limits the binary NPC
 state blob size in bytes.
 

@@ -3,14 +3,26 @@ const LogHelper = require("../../loghelper");
 const MData = require("../../multplayerdata/mdata");
 
 const NPC_SYNC_SLOT = 427;
-const MESSAGE_OWNER = 0;
+const MESSAGE_EVENT_OWNER = 0;
 const MESSAGE_CLIENT_ID = 1;
 const MESSAGE_STATE = 2;
-const MESSAGE_RELEASE = 3;
-const MESSAGE_CLAIM = 4;
+const MESSAGE_AVAILABILITY = 3;
+const MESSAGE_EVENT_CAPABILITIES = 4;
 const STATE_POSITION = 0;
 const STATE_SPRITE = 1;
 const STATE_ACTIVITY = 2;
+const CONTROL_POSITION = 0;
+const CONTROL_METADATA = 1;
+const CAPABILITY_POSITION = 1;
+const CAPABILITY_METADATA = 2;
+
+function controlKey(eventId, channel) {
+	return `${eventId}:${channel}`;
+}
+
+function channelForState(stateType) {
+	return stateType === STATE_POSITION ? CONTROL_POSITION : CONTROL_METADATA;
+}
 
 function validateState(packet, reportInvalid) {
 	const reject = reason => {
@@ -74,18 +86,21 @@ function validateState(packet, reportInvalid) {
 class NpcSyncModule {
 	constructor(mapServer) {
 		this.mapServer = mapServer;
-		this.owner = null;
 		this.members = [];
+		this.available = new Map();
+		this.eligible = new Map();
+		this.owners = new Map();
 		this.states = new Map();
 	}
 
 	clientJoined(client) {
 		this.members.push(client);
-		if (!this.owner) {
-			this.owner = client;
-			this.broadcastOwner();
-		} else {
-			this.sendOwner(client);
+		this.available.set(client, false);
+		this.eligible.set(client, new Map());
+
+		for (const [key, owner] of this.owners) {
+			const [eventId, channel] = key.split(":").map(Number);
+			this.sendEventOwner(client, eventId, channel, owner);
 		}
 
 		for (const state of this.states.values()) {
@@ -95,53 +110,76 @@ class NpcSyncModule {
 
 	clientLeft(client) {
 		this.members = this.members.filter(member => member !== client);
-		if (this.owner !== client) {
+		this.available.delete(client);
+		this.eligible.delete(client);
+		if (!this.members.length) {
+			this.owners.clear();
+			this.states.clear();
 			return;
 		}
-
-		this.owner = this.members[0] || null;
-		if (this.owner) {
-			this.broadcastOwner();
-			for (const state of this.states.values()) {
-				this.sendState(this.owner, state, true);
-			}
-		} else {
-			this.states.clear();
-		}
+		this.rebalance();
 	}
 
 	processPacket(client, packet) {
-		if (packet.length === 1 && packet.readUInt8(0) === MESSAGE_CLAIM) {
-			if (!this.owner && this.members.includes(client)) {
-				this.owner = client;
-				this.broadcastOwner();
-			}
+		if (!this.members.includes(client)) {
 			return;
 		}
 
-		if (packet.length === 1 && packet.readUInt8(0) === MESSAGE_RELEASE) {
-			if (client === this.owner) {
-				this.releaseOwner(client);
+		if (packet.length > 0 && packet.readUInt8(0) === MESSAGE_AVAILABILITY) {
+			if (packet.length !== 2 || packet.readUInt8(1) > 1) {
+				return;
 			}
+			const available = packet.readUInt8(1) === 1;
+			this.available.set(client, available);
+			if (!available) {
+				this.eligible.get(client).clear();
+			}
+			this.rebalance();
+			return;
+		}
+
+		if (packet.length > 0 && packet.readUInt8(0) === MESSAGE_EVENT_CAPABILITIES) {
+			if (packet.length !== 4 || !this.available.get(client)) {
+				return;
+			}
+			const eventId = packet.readUInt16LE(1);
+			const capabilities = packet.readUInt8(3);
+			if (eventId === 0 || capabilities > (CAPABILITY_POSITION | CAPABILITY_METADATA)) {
+				return;
+			}
+			const clientEligibility = this.eligible.get(client);
+			if (capabilities === 0) {
+				clientEligibility.delete(eventId);
+			} else {
+				clientEligibility.set(eventId, capabilities);
+			}
+			this.rebalance();
+			return;
+		}
+
+		if (packet.length < 4 || packet.readUInt8(0) !== MESSAGE_STATE) {
+			return;
+		}
+		const eventId = packet.readUInt16LE(1);
+		const stateType = packet.readUInt8(3);
+		if (eventId === 0 || stateType > STATE_ACTIVITY
+				|| this.owners.get(controlKey(eventId, channelForState(stateType))) !== client) {
 			return;
 		}
 
 		const maxStateSize = config.rules.npcSync.maxStateSize;
-		if (client !== this.owner) {
-			return;
-		}
-		const eventId = packet.length >= 3 ? packet.readUInt16LE(1) : "unknown";
 		if (packet.length > maxStateSize) {
 			LogHelper.warn(`Rejected oversized NPC sync state from client ${client.connectionId}, event ${eventId}: maximum ${maxStateSize} bytes; received ${packet.length}; state=${packet.toString("hex")}`);
 			return;
 		}
+
 		if (!validateState(packet, reason => {
+			const eventId = packet.length >= 3 ? packet.readUInt16LE(1) : "unknown";
 			LogHelper.warn(`Rejected invalid NPC sync state from client ${client.connectionId}, event ${eventId}: ${reason}; state=${packet.toString("hex")}`);
 		})) {
 			return;
 		}
 
-		const stateType = packet.readUInt8(3);
 		const key = `${eventId}:${stateType}`;
 		const retainedState = Buffer.from(packet);
 		this.states.set(key, retainedState);
@@ -152,35 +190,88 @@ class NpcSyncModule {
 		}
 	}
 
-	releaseOwner(client) {
-		this.owner = this.members.find(member => member !== client) || null;
-		if (this.owner) {
-			this.broadcastOwner();
-			for (const state of this.states.values()) {
-				this.sendState(this.owner, state, true);
+	rebalance() {
+		for (const channel of [CONTROL_POSITION, CONTROL_METADATA]) {
+			const capability = channel === CONTROL_POSITION
+				? CAPABILITY_POSITION
+				: CAPABILITY_METADATA;
+			const counts = new Map(this.members.map(member => [member, 0]));
+			const eventIds = new Set();
+			for (const client of this.members) {
+				if (!this.available.get(client)) {
+					continue;
+				}
+				for (const [eventId, capabilities] of this.eligible.get(client)) {
+					if (capabilities & capability) {
+						eventIds.add(eventId);
+					}
+				}
 			}
-		} else {
-			this.states.clear();
-			this.broadcastOwner();
+
+			const desired = new Map();
+			for (const eventId of [...eventIds].sort((a, b) => a - b)) {
+				const candidates = this.members.filter(member =>
+					this.available.get(member)
+					&& (this.eligible.get(member).get(eventId) & capability));
+				if (!candidates.length) {
+					continue;
+				}
+				const owner = candidates.reduce((leastLoaded, candidate) =>
+					counts.get(candidate) < counts.get(leastLoaded) ? candidate : leastLoaded);
+				desired.set(eventId, owner);
+				counts.set(owner, counts.get(owner) + 1);
+			}
+
+			const affectedEvents = new Set([
+				...Array.from(this.owners.keys())
+					.filter(key => Number(key.split(":")[1]) === channel)
+					.map(key => Number(key.split(":")[0])),
+				...desired.keys()
+			]);
+			for (const eventId of affectedEvents) {
+				const key = controlKey(eventId, channel);
+				const oldOwner = this.owners.get(key) || null;
+				const newOwner = desired.get(eventId) || null;
+				if (oldOwner === newOwner) {
+					continue;
+				}
+				if (newOwner) {
+					this.owners.set(key, newOwner);
+				} else {
+					this.owners.delete(key);
+				}
+				this.broadcastEventOwner(eventId, channel, newOwner);
+				if (newOwner) {
+					for (const state of this.states.values()) {
+						if (state.readUInt16LE(1) === eventId
+								&& channelForState(state.readUInt8(3)) === channel) {
+							this.sendState(newOwner, state, true);
+						}
+					}
+				}
+			}
 		}
 	}
 
-	sendOwner(client) {
-		const owner = this.owner || client;
-		const payload = Buffer.alloc(5);
-		payload.writeUInt8(MESSAGE_OWNER, 0);
-		payload.writeUInt32LE(this.owner ? this.owner.connectionId : 0, 1);
-		client.sendMDataPacket(MData.make(owner, NPC_SYNC_SLOT, payload, MData.scope.map), true);
+	sendEventOwner(client, eventId, channel, owner) {
+		const payload = Buffer.alloc(8);
+		payload.writeUInt8(MESSAGE_EVENT_OWNER, 0);
+		payload.writeUInt16LE(eventId, 1);
+		payload.writeUInt8(channel, 3);
+		payload.writeUInt32LE(owner ? owner.connectionId : 0, 4);
+		client.sendMDataPacket(MData.make(owner || client, NPC_SYNC_SLOT, payload, MData.scope.map), true);
 	}
 
-	broadcastOwner() {
+	broadcastEventOwner(eventId, channel, owner) {
 		for (const client of this.members) {
-			this.sendOwner(client);
+			this.sendEventOwner(client, eventId, channel, owner);
 		}
 	}
 
 	sendState(client, state, forceEcho = false) {
-		client.sendMDataPacket(MData.make(this.owner, NPC_SYNC_SLOT, state, MData.scope.map), forceEcho);
+		const channel = channelForState(state.readUInt8(3));
+		const owner = this.owners.get(controlKey(state.readUInt16LE(1), channel));
+		client.sendMDataPacket(MData.make(owner || client, NPC_SYNC_SLOT, state, MData.scope.map), forceEcho);
 	}
 }
 
