@@ -26,8 +26,7 @@
 			}
 		},
 		"npcSync": {
-			"enabled": true,
-			"maxStateSize": 256
+			"enabled": true
 		}
 	},	
 	"echo": true

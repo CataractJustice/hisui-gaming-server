@@ -206,62 +206,6 @@ Broadcast/Store data
 |UInt16|2|Data slot|
 |Blob|4|Any data that should be stored/broadcasted|
 
-### NPC synchronization datapacket
-
-NPC synchronization uses the ordinary binary datapacket (client-to-server
-type 1 and server-to-client type 3), on slot 427. The server preprocesses
-this slot for map-scoped ownership, relay, and snapshots; it is not stored or
-forwarded through generic datapacket handling. Every slot blob begins with a
-binary message subtype:
-
-|Subtype|Value|Payload after subtype|
-|---|---:|---|
-|Event owner|0|UInt16LE event id, UInt8 control channel, UInt32LE controller connection id (0 means none)|
-|Client id|1|UInt32LE unique connection id; delivered with direct scope|
-|State|2|UInt16LE event id, UInt8 state type, then type-specific bytes|
-|Availability|3|UInt8 boolean; false while outside the active map scene|
-|Event capabilities|4|UInt16LE event id, UInt8 capability bitmask (position=1, sprite/activity=2)|
-|Event movement intent|5|UInt16LE event id, UInt32LE client connection id, UInt8 mode (0=none, 1=toward player, 2=away from player)|
-|Event sync request|6|UInt16LE event id, UInt32LE client connection id, UInt8 boolean|
-
-Control channels are position (0) and metadata (1). The server balances each
-channel's event assignments across available clients that report the matching
-capability. Clients update availability when leaving or returning to the map
-scene, and report capability changes when event settings or move types change.
-Player-dependent event movement intents are relayed and retained for new map
-clients, then cleared when their source becomes unavailable or disconnects.
-The movement controller follows the nearest player who has opted into movement
-for that event, using that player's reported toward/away mode.
-Event sync requests are similarly retained and relayed; they indicate which
-players should collide with a synchronized event.
-
-State types are position (0), sprite (1), and activity (2). Position contains
-UInt16LE x and y, UInt8 direction, facing, and jumping, followed by UInt16LE
-begin-jump-x and begin-jump-y values. Position packets are sent only when an
-event starts moving to a new tile; remaining-step timing is local to each
-client. Sprite contains UInt8 index, hidden, transparency, and UTF-8 name
-length, followed by the name bytes (at most 128 bytes). Activity contains one
-UInt8 boolean. Boolean fields must be 0 or 1. All integer fields are
-little-endian.
-
-NPC control is assigned per event and distributed as evenly as the reported
-capabilities allow. A client entering a menu relinquishes its assignments;
-when it returns to the map, the server includes it in the balance again. The
-server clears retained NPC states when the map becomes empty. NPC synchronization is enabled by
-`rules.npcSync.enabled`; `rules.npcSync.maxStateSize` limits the binary NPC
-state blob size in bytes.
-
-Possible flags that client can use are
-|Flag description|Flag mask byte|
-|---|---|
-|Broadcast data to players in the same map|0|
-|Broadcast data to players playing the same game|1|
-|Broadcast data to whole server|2|
-|Store data for this player|3|
-|Store data for current map|4|
-|Store data for current game|5|
-|Store data for current server|6|
-
 ## Dependencies
 
 ```bash

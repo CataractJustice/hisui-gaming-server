@@ -1,7 +1,7 @@
 const MData = require("../multplayerdata/mdata");
 const config = require('../conf/conf');
 const LogHelper = require("../loghelper");
-const { NpcSyncModule, NPC_SYNC_SLOT } = require("./modules/npc-sync");
+const { NpcSyncModule } = require("./modules/npc-sync");
 class MapServer {
 	clients;
 	gameserver;
@@ -28,8 +28,8 @@ class MapServer {
 			LogHelper.warn(`Client ${client.connectionId} sent data too large, max allowed is ${config.rules.mdata.maxSlotDataSize} received is ${packet.data.length}`);
 			return;
 		}
-		if(packet.slot === NPC_SYNC_SLOT) {
-			this.npcSync?.processPacket(client, packet.data);
+		if(this.npcSync?.isSlotHandledByThisModule(packet.slot)) {
+			this.npcSync.processPacket(client, packet.slot, packet.data);
 			return;
 		}
 

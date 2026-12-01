@@ -6,7 +6,6 @@ const path = require('path');
 const express = require('express');
 const cookieParser = require('cookie-parser');
 const MClient = require("../client/mclient");
-const { sendClientId } = require("./modules/npc-sync");
 const LogHelper = require("../loghelper");
 const MData = require('../multplayerdata/mdata');
 const GameServer = require('./gameserver');
@@ -159,7 +158,6 @@ class MainServer {
 		let mclient = new MClient(client, request, this);
 		this.#clients[client.connectionId] = mclient;
 		if(conf.echo) mclient.echoId();
-		if (conf.rules.npcSync?.enabled) sendClientId(mclient);
 		mclient.sendMDataPackets(this.mdata.getFull());
 		client.onmessage = (req)=>this.onMessage(mclient, req);
 		client.on('close', ()=>this.onClose(mclient));
