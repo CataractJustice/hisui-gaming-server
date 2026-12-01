@@ -1,6 +1,7 @@
 const MData = require("../multplayerdata/mdata");
 const config = require('../conf/conf');
 const LogHelper = require("../loghelper");
+const { NpcSyncModule, NPC_SYNC_SLOT } = require("./modules/npc-sync");
 class MapServer {
 	clients;
 	gameserver;
@@ -13,18 +14,22 @@ class MapServer {
 		this.mdata = new MData();
 		this.clientCount = 0;
 		this.id = id;
+		this.npcSync = config.rules.npcSync?.enabled ? new NpcSyncModule(this) : null;
 	}
 
 	processPacket(client, data) {
-
 		let packet = this.parsePacket(data);
-		if(data.slot > config.rules.mdata.maxSlot) 
+		if(packet.slot > config.rules.mdata.maxSlot)
 		{
 			LogHelper.warn(`Client ${client.connectionId} send data with slot id to lange, max allowed is ${config.rules.mdata.maxSlot} received is ${packet.slot}`);	
 		}
 		if(packet.data.length > config.rules.mdata.maxSlotDataSize) 
 		{
 			LogHelper.warn(`Client ${client.connectionId} sent data too large, max allowed is ${config.rules.mdata.maxSlotDataSize} received is ${packet.data.length}`);
+			return;
+		}
+		if(packet.slot === NPC_SYNC_SLOT) {
+			this.npcSync?.processPacket(client, packet.data);
 			return;
 		}
 
@@ -105,6 +110,7 @@ class MapServer {
 			}
 		}
 		this.clientCount++;
+		this.npcSync?.clientJoined(client);
 	}
 
 	disconnectClient(client) {
@@ -113,6 +119,10 @@ class MapServer {
 			this.clients[c].sendDisconnectPacket(client);
 		}
 		this.clientCount--;
+		this.npcSync?.clientLeft(client);
+		if(this.clientCount === 0) {
+			this.gameserver.removeEmptyMap(this);
+		}
 	}
 }
 

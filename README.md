@@ -177,10 +177,10 @@ Player data packet structure
 |---|---|---|
 |UInt8|0|Packet type|
 |UInt8|1|Broadcast scope|
-|UInt32|2|Data owner id|
-|UInt16|6|Data slot|
-|Blob|8|Stored data|
-
+|UInt64|2|Data owner's account id|
+|UInt32|10|Map number|
+|UInt16|14|Data slot|
+|Blob|16|Stored data|
 
 ### Client-to-Server packets
 All client-to-server packets start with a single byte that specify its type
@@ -205,6 +205,33 @@ Broadcast/Store data
 |UInt8|1|Flags mask|
 |UInt16|2|Data slot|
 |Blob|4|Any data that should be stored/broadcasted|
+
+### NPC synchronization datapacket
+
+NPC synchronization uses the ordinary binary datapacket (client-to-server
+type 1 and server-to-client type 3), on slot 427. The server preprocesses
+this slot for map-scoped ownership, relay, and snapshots; it is not stored or
+forwarded through generic datapacket handling. Every slot blob begins with a
+binary message subtype:
+
+|Subtype|Value|Payload after subtype|
+|---|---:|---|
+|Owner|0|UInt32LE controller connection id (0 means none)|
+|Client id|1|UInt32LE unique connection id; delivered with direct scope|
+|State|2|UInt16LE event id, UInt8 state type, then type-specific bytes|
+
+State types are position (0), sprite (1), and activity (2). Position contains
+UInt16LE x and y, UInt8 direction, facing, and jumping, followed by UInt16LE
+remaining-step, begin-jump-x, and begin-jump-y values. Sprite contains UInt8
+index, hidden, transparency, and UTF-8 name length, followed by the name bytes
+(at most 128 bytes). Activity contains one UInt8 boolean. Boolean fields must
+be 0 or 1. All integer fields are little-endian.
+
+The first client to join a map becomes its NPC controller. If it leaves,
+control passes to the next client in that map. The server clears retained NPC
+states when the map becomes empty. NPC synchronization is enabled by
+`rules.npcSync.enabled`; `rules.npcSync.maxStateSize` limits the binary NPC
+state blob size in bytes.
 
 Possible flags that client can use are
 |Flag description|Flag mask byte|

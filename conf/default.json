@@ -24,6 +24,10 @@
 				"game": true,
 				"server": false
 			}
+		},
+		"npcSync": {
+			"enabled": true,
+			"maxStateSize": 256
 		}
 	},	
 	"echo": true

@@ -18,7 +18,8 @@ class MData {
 			personal: 1,
 			map: 2,
 			game: 3,
-			server: 4 
+			server: 4,
+			direct: 5
 		}
 	};
 

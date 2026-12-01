@@ -27,9 +27,6 @@ class GameServer {
 		delete this.clients[client.connectionId];
 		if(client.map) {
 			client.map.disconnectClient(client);
-			if(client.map.clientsCount == 0) {
-			    delete this.mapservers[client.map.id];
-			}
 		}
 		this.clientsCount--;
 	}
@@ -44,6 +41,12 @@ class GameServer {
 		if(!this.mapservers[id])
 			this.mapservers[id] = new MapServer(id, this); 
 		return this.mapservers[id];
+	}
+
+	removeEmptyMap(mapServer) {
+		if (mapServer.clientCount === 0 && this.mapservers[mapServer.id] === mapServer) {
+			delete this.mapservers[mapServer.id];
+		}
 	}
 }
 

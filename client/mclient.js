@@ -4,7 +4,7 @@ const config = require('../conf/conf');
 const LogHelper = require('../loghelper');
 const { validateSession } = require('../server/database');
 
-let lastConnectionId = 0;
+let lastConnectionId = 1;
 
 const PacketType = {
 	connect: 0,
@@ -115,8 +115,8 @@ class MClient {
 		LogHelper.log(`Outgoing in map: client ${this.connectionId}, accountId=${accountId}, data: ${buffer.get().toString("hex")}`)
 	}
 
-	sendMDataPacket(mdataSlot) {
-		if((mdataSlot.owner.connectionId == this.#connectionId) && !config.echo) return;
+	sendMDataPacket(mdataSlot, forceEcho = false) {
+		if((mdataSlot.owner.connectionId == this.#connectionId) && !config.echo && !forceEcho) return;
 		let buffer = new BufferBuilder();
 		buffer.addUint8Array([PacketType.mdata, mdataSlot.scope]);
 		const ownerAccountId = mdataSlot.owner.accountId ? BigInt(mdataSlot.owner.accountId) : BigInt(0);

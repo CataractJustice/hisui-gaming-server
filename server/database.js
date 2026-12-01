@@ -79,8 +79,8 @@ ensurePlaytimeColumns();
 
 function generateAccountId() {
     const buffer = crypto.randomBytes(8);
-    let id = buffer.readBigUInt64LE(0);
-    id = id & 0x7FFFFFFFFFFFFFFFn;
+    // Account IDs pass through JavaScript Number values elsewhere in this module.
+    let id = buffer.readBigUInt64LE(0) & BigInt(Number.MAX_SAFE_INTEGER);
     if (id === 0n) id = 1n;
     return id;
 }
@@ -239,17 +239,36 @@ function getAccountById(accountId) {
 }
 
 function getUsernameById(accountId) {
-    const numericId = Number(accountId);
-    if (!Number.isFinite(numericId)) {
+    const id = String(accountId);
+    if (!/^\d+$/.test(id)) {
         return null;
     }
-    const stmt = db.prepare(`
+
+    const query = `
         SELECT a.id, a.username, a.guest_name, a.account_type, d.playtime_total
         FROM accounts a
         LEFT JOIN account_data d ON d.account_id = a.id
         WHERE a.id = ?
-    `);
-    const account = stmt.get(numericId);
+    `;
+    const numericId = Number(id);
+    let account = Number.isSafeInteger(numericId)
+        ? db.prepare(query).get(numericId)
+        : null;
+
+    if (!account) {
+        account = db.prepare(`
+            SELECT a.id, a.username, a.guest_name, a.account_type, d.playtime_total
+            FROM accounts a
+            LEFT JOIN account_data d ON d.account_id = a.id
+            WHERE CAST(a.id AS TEXT) = ?
+        `).get(id);
+    }
+
+    // Older account IDs were converted from BigInt to Number during creation.
+    // Keep their rounded wire IDs resolvable while new IDs remain exact.
+    if (!account && Number.isFinite(numericId)) {
+        account = db.prepare(query).get(numericId);
+    }
     if (!account) return null;
     return {
         id: account.id.toString(),
