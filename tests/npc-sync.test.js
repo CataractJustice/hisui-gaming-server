@@ -73,6 +73,15 @@ function movementIntentPacket(eventId, clientId, movement) {
 	return packet;
 }
 
+function eventSyncRequestPacket(eventId, clientId, wantsSync) {
+	const packet = Buffer.alloc(8);
+	packet.writeUInt8(6, 0);
+	packet.writeUInt16LE(eventId, 1);
+	packet.writeUInt32LE(clientId, 3);
+	packet.writeUInt8(wantsSync ? 1 : 0, 7);
+	return packet;
+}
+
 function advertise(npcSync, client, eventIds, capabilities = 3) {
 	npcSync.processPacket(client, availabilityPacket(true));
 	for (const eventId of eventIds) {
@@ -177,10 +186,16 @@ test("dropping position eligibility reassigns only movement control", () => {
 	const previousPositionOwner = eventOwner(npcSync, 7, 0);
 	const previousMetadataOwner = eventOwner(npcSync, 7, 1);
 	const newPositionOwner = previousPositionOwner === first ? second : first;
+	npcSync.processPacket(
+		previousPositionOwner,
+		eventSyncRequestPacket(7, previousPositionOwner.connectionId, true)
+	);
 	npcSync.processPacket(previousPositionOwner, capabilitiesPacket(7, 2));
 
 	assert.equal(eventOwner(npcSync, 7, 0), newPositionOwner);
 	assert.equal(eventOwner(npcSync, 7, 1), previousMetadataOwner);
+	assert.equal(npcSync.eventSyncRequests.size, 0);
+	assert.equal(getSubtypePackets(newPositionOwner, 6).at(-1).blob.readUInt8(7), 0);
 
 	const rejectedUpdate = makePosition(7, 10);
 	npcSync.processPacket(previousPositionOwner, rejectedUpdate);
@@ -228,6 +243,37 @@ test("relays and retains per-client movement intents and clears them when unavai
 	mapServer.clients[38] = latest;
 	npcSync.clientJoined(latest);
 	assert.equal(getSubtypePackets(latest, 5).length, 0);
+});
+
+test("relays per-event sync requests and clears them on opt-out or unavailability", () => {
+	const first = makeClient(45);
+	const second = makeClient(46);
+	const mapServer = { id: 8, clients: { 45: first, 46: second } };
+	const npcSync = new NpcSyncModule(mapServer);
+	npcSync.clientJoined(first);
+	npcSync.clientJoined(second);
+	advertise(npcSync, first, [9], 1);
+
+	const request = eventSyncRequestPacket(9, first.connectionId, true);
+	npcSync.processPacket(first, request);
+	assert.deepEqual(getSubtypePackets(second, 6).at(-1).blob, request);
+
+	const late = makeClient(47);
+	mapServer.clients[47] = late;
+	npcSync.clientJoined(late);
+	assert.deepEqual(getSubtypePackets(late, 6).at(-1).blob, request);
+
+	npcSync.processPacket(first, eventSyncRequestPacket(9, second.connectionId, true));
+	assert.equal(getSubtypePackets(second, 6).length, 1);
+
+	npcSync.processPacket(first, eventSyncRequestPacket(9, first.connectionId, false));
+	assert.equal(getSubtypePackets(second, 6).at(-1).blob.readUInt8(7), 0);
+	assert.equal(npcSync.eventSyncRequests.size, 0);
+
+	npcSync.processPacket(first, request);
+	npcSync.processPacket(first, availabilityPacket(false));
+	assert.equal(getSubtypePackets(second, 6).at(-1).blob.readUInt8(7), 0);
+	assert.equal(npcSync.eventSyncRequests.size, 0);
 });
 
 test("rejects malformed binary fields with diagnostic detail", () => {

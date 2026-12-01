@@ -9,6 +9,7 @@ const MESSAGE_STATE = 2;
 const MESSAGE_AVAILABILITY = 3;
 const MESSAGE_EVENT_CAPABILITIES = 4;
 const MESSAGE_EVENT_MOVEMENT = 5;
+const MESSAGE_EVENT_SYNC_REQUEST = 6;
 const STATE_POSITION = 0;
 const STATE_SPRITE = 1;
 const STATE_ACTIVITY = 2;
@@ -93,6 +94,7 @@ class NpcSyncModule {
 		this.owners = new Map();
 		this.states = new Map();
 		this.movementIntents = new Map();
+		this.eventSyncRequests = new Map();
 	}
 
 	clientJoined(client) {
@@ -112,6 +114,10 @@ class NpcSyncModule {
 		for (const intent of this.movementIntents.values()) {
 			this.sendMovementIntent(client, intent.client, intent.packet);
 		}
+
+		for (const request of this.eventSyncRequests.values()) {
+			this.sendEventSyncRequest(client, request.client, request.packet);
+		}
 	}
 
 	clientLeft(client) {
@@ -119,6 +125,7 @@ class NpcSyncModule {
 		this.available.delete(client);
 		this.eligible.delete(client);
 		this.clearMovementIntents(client);
+		this.clearEventSyncRequests(client);
 		if (!this.members.length) {
 			this.owners.clear();
 			this.states.clear();
@@ -141,6 +148,7 @@ class NpcSyncModule {
 			if (!available) {
 				this.eligible.get(client).clear();
 				this.clearMovementIntents(client);
+				this.clearEventSyncRequests(client);
 			}
 			this.rebalance();
 			return;
@@ -160,6 +168,9 @@ class NpcSyncModule {
 				clientEligibility.delete(eventId);
 			} else {
 				clientEligibility.set(eventId, capabilities);
+			}
+			if (!(capabilities & CAPABILITY_POSITION)) {
+				this.clearEventSyncRequest(client, eventId);
 			}
 			this.rebalance();
 			return;
@@ -195,6 +206,39 @@ class NpcSyncModule {
 			}
 			this.movementIntents.set(key, { client, packet: retainedPacket });
 			this.broadcastMovementIntent(client, retainedPacket);
+			return;
+		}
+
+		if (packet.length > 0 && packet.readUInt8(0) === MESSAGE_EVENT_SYNC_REQUEST) {
+			if (packet.length !== 8 || !this.available.get(client)) {
+				return;
+			}
+			const eventId = packet.readUInt16LE(1);
+			const clientId = packet.readUInt32LE(3);
+			const wantsSync = packet.readUInt8(7);
+			if (eventId === 0 || clientId !== client.connectionId || wantsSync > 1) {
+				return;
+			}
+			if (wantsSync !== 0
+					&& !(this.eligible.get(client).get(eventId) & CAPABILITY_POSITION)) {
+				return;
+			}
+
+			const key = `${clientId}:${eventId}`;
+			if (wantsSync === 0) {
+				if (this.eventSyncRequests.delete(key)) {
+					this.broadcastEventSyncRequest(client, packet);
+				}
+				return;
+			}
+
+			const retainedPacket = Buffer.from(packet);
+			const existing = this.eventSyncRequests.get(key);
+			if (existing && existing.packet.equals(retainedPacket)) {
+				return;
+			}
+			this.eventSyncRequests.set(key, { client, packet: retainedPacket });
+			this.broadcastEventSyncRequest(client, retainedPacket);
 			return;
 		}
 
@@ -327,6 +371,30 @@ class NpcSyncModule {
 		}
 	}
 
+	clearEventSyncRequests(client) {
+		for (const [key, request] of this.eventSyncRequests) {
+			if (request.client !== client) {
+				continue;
+			}
+			this.eventSyncRequests.delete(key);
+			const packet = Buffer.from(request.packet);
+			packet.writeUInt8(0, 7);
+			this.broadcastEventSyncRequest(client, packet);
+		}
+	}
+
+	clearEventSyncRequest(client, eventId) {
+		const key = `${client.connectionId}:${eventId}`;
+		const request = this.eventSyncRequests.get(key);
+		if (!request || request.client !== client) {
+			return;
+		}
+		this.eventSyncRequests.delete(key);
+		const packet = Buffer.from(request.packet);
+		packet.writeUInt8(0, 7);
+		this.broadcastEventSyncRequest(client, packet);
+	}
+
 	broadcastMovementIntent(client, packet) {
 		for (const recipient of this.members) {
 			this.sendMovementIntent(recipient, client, packet);
@@ -334,6 +402,19 @@ class NpcSyncModule {
 	}
 
 	sendMovementIntent(recipient, source, packet) {
+		recipient.sendMDataPacket(
+			MData.make(source, NPC_SYNC_SLOT, packet, MData.scope.map),
+			true
+		);
+	}
+
+	broadcastEventSyncRequest(client, packet) {
+		for (const recipient of this.members) {
+			this.sendEventSyncRequest(recipient, client, packet);
+		}
+	}
+
+	sendEventSyncRequest(recipient, source, packet) {
 		recipient.sendMDataPacket(
 			MData.make(source, NPC_SYNC_SLOT, packet, MData.scope.map),
 			true

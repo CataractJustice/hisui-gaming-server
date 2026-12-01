@@ -222,6 +222,7 @@ binary message subtype:
 |Availability|3|UInt8 boolean; false while outside the active map scene|
 |Event capabilities|4|UInt16LE event id, UInt8 capability bitmask (position=1, sprite/activity=2)|
 |Event movement intent|5|UInt16LE event id, UInt32LE client connection id, UInt8 mode (0=none, 1=toward player, 2=away from player)|
+|Event sync request|6|UInt16LE event id, UInt32LE client connection id, UInt8 boolean|
 
 Control channels are position (0) and metadata (1). The server balances each
 channel's event assignments across available clients that report the matching
@@ -231,6 +232,8 @@ Player-dependent event movement intents are relayed and retained for new map
 clients, then cleared when their source becomes unavailable or disconnects.
 The movement controller follows the nearest player who has opted into movement
 for that event, using that player's reported toward/away mode.
+Event sync requests are similarly retained and relayed; they indicate which
+players should collide with a synchronized event.
 
 State types are position (0), sprite (1), and activity (2). Position contains
 UInt16LE x and y, UInt8 direction, facing, and jumping, followed by UInt16LE
