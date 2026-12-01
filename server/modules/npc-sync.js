@@ -6,6 +6,8 @@ const NPC_SYNC_SLOT = 427;
 const MESSAGE_OWNER = 0;
 const MESSAGE_CLIENT_ID = 1;
 const MESSAGE_STATE = 2;
+const MESSAGE_RELEASE = 3;
+const MESSAGE_CLAIM = 4;
 const STATE_POSITION = 0;
 const STATE_SPRITE = 1;
 const STATE_ACTIVITY = 2;
@@ -25,8 +27,8 @@ function validateState(packet, reportInvalid) {
 	}
 	switch (packet.readUInt8(3)) {
 		case STATE_POSITION: {
-			if (packet.length !== 17) {
-				return reject(`position state must be 17 bytes; received ${packet.length}`);
+			if (packet.length !== 15) {
+				return reject(`position state must be 15 bytes; received ${packet.length}`);
 			}
 			const fields = [
 				["x", packet.readUInt16LE(4), 65535],
@@ -34,9 +36,8 @@ function validateState(packet, reportInvalid) {
 				["direction", packet.readUInt8(8), 7],
 				["facing", packet.readUInt8(9), 3],
 				["jumping", packet.readUInt8(10), 1],
-				["remaining", packet.readUInt16LE(11), 256],
-				["beginX", packet.readUInt16LE(13), 65535],
-				["beginY", packet.readUInt16LE(15), 65535]
+				["beginX", packet.readUInt16LE(11), 65535],
+				["beginY", packet.readUInt16LE(13), 65535]
 			];
 			for (const [field, value, max] of fields) {
 				if (value > max) {
@@ -110,6 +111,21 @@ class NpcSyncModule {
 	}
 
 	processPacket(client, packet) {
+		if (packet.length === 1 && packet.readUInt8(0) === MESSAGE_CLAIM) {
+			if (!this.owner && this.members.includes(client)) {
+				this.owner = client;
+				this.broadcastOwner();
+			}
+			return;
+		}
+
+		if (packet.length === 1 && packet.readUInt8(0) === MESSAGE_RELEASE) {
+			if (client === this.owner) {
+				this.releaseOwner(client);
+			}
+			return;
+		}
+
 		const maxStateSize = config.rules.npcSync.maxStateSize;
 		if (client !== this.owner) {
 			return;
@@ -133,6 +149,19 @@ class NpcSyncModule {
 			if (recipient !== client) {
 				this.sendState(recipient, retainedState);
 			}
+		}
+	}
+
+	releaseOwner(client) {
+		this.owner = this.members.find(member => member !== client) || null;
+		if (this.owner) {
+			this.broadcastOwner();
+			for (const state of this.states.values()) {
+				this.sendState(this.owner, state, true);
+			}
+		} else {
+			this.states.clear();
+			this.broadcastOwner();
 		}
 	}
 

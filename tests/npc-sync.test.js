@@ -20,7 +20,7 @@ function makeClient(connectionId) {
 }
 
 function makePosition(eventId, x, direction = 2) {
-	const packet = Buffer.alloc(17);
+	const packet = Buffer.alloc(15);
 	packet.writeUInt8(2, 0);
 	packet.writeUInt16LE(eventId, 1);
 	packet.writeUInt8(0, 3);
@@ -29,9 +29,8 @@ function makePosition(eventId, x, direction = 2) {
 	packet.writeUInt8(direction, 8);
 	packet.writeUInt8(2, 9);
 	packet.writeUInt8(0, 10);
-	packet.writeUInt16LE(0, 11);
-	packet.writeUInt16LE(x, 13);
-	packet.writeUInt16LE(1, 15);
+	packet.writeUInt16LE(x, 11);
+	packet.writeUInt16LE(1, 13);
 	return packet;
 }
 
@@ -99,6 +98,35 @@ test("clears retained NPC state when the last map client leaves", () => {
 	npcSync.clientJoined(mapServer.clients[13]);
 	assert.equal(npcSync.states.size, 0);
 	assert.equal(getSubtypePackets(mapServer.clients[13], 2).length, 0);
+});
+
+test("transfers control when the current controller relinquishes it", () => {
+	const first = makeClient(20);
+	const second = makeClient(21);
+	const mapServer = { id: 5, clients: { 20: first, 21: second } };
+	const npcSync = new NpcSyncModule(mapServer);
+	npcSync.clientJoined(first);
+	npcSync.clientJoined(second);
+
+	npcSync.processPacket(first, Buffer.from([3]));
+
+	assert.equal(npcSync.owner, second);
+	assert.equal(getSubtypePackets(first, 0).at(-1).blob.readUInt32LE(1), 21);
+	assert.equal(getSubtypePackets(second, 0).at(-1).blob.readUInt32LE(1), 21);
+});
+
+test("a map client can claim control again when no controller is assigned", () => {
+	const client = makeClient(22);
+	const mapServer = { id: 5, clients: { 22: client } };
+	const npcSync = new NpcSyncModule(mapServer);
+	npcSync.clientJoined(client);
+
+	npcSync.processPacket(client, Buffer.from([3]));
+	assert.equal(npcSync.owner, null);
+	npcSync.processPacket(client, Buffer.from([4]));
+
+	assert.equal(npcSync.owner, client);
+	assert.equal(getSubtypePackets(client, 0).at(-1).blob.readUInt32LE(1), 22);
 });
 
 test("rejects malformed binary fields with diagnostic detail", () => {
