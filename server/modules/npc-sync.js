@@ -8,6 +8,7 @@ const MESSAGE_CLIENT_ID = 1;
 const MESSAGE_STATE = 2;
 const MESSAGE_AVAILABILITY = 3;
 const MESSAGE_EVENT_CAPABILITIES = 4;
+const MESSAGE_EVENT_MOVEMENT = 5;
 const STATE_POSITION = 0;
 const STATE_SPRITE = 1;
 const STATE_ACTIVITY = 2;
@@ -91,6 +92,7 @@ class NpcSyncModule {
 		this.eligible = new Map();
 		this.owners = new Map();
 		this.states = new Map();
+		this.movementIntents = new Map();
 	}
 
 	clientJoined(client) {
@@ -106,12 +108,17 @@ class NpcSyncModule {
 		for (const state of this.states.values()) {
 			this.sendState(client, state, true);
 		}
+
+		for (const intent of this.movementIntents.values()) {
+			this.sendMovementIntent(client, intent.client, intent.packet);
+		}
 	}
 
 	clientLeft(client) {
 		this.members = this.members.filter(member => member !== client);
 		this.available.delete(client);
 		this.eligible.delete(client);
+		this.clearMovementIntents(client);
 		if (!this.members.length) {
 			this.owners.clear();
 			this.states.clear();
@@ -133,6 +140,7 @@ class NpcSyncModule {
 			this.available.set(client, available);
 			if (!available) {
 				this.eligible.get(client).clear();
+				this.clearMovementIntents(client);
 			}
 			this.rebalance();
 			return;
@@ -154,6 +162,39 @@ class NpcSyncModule {
 				clientEligibility.set(eventId, capabilities);
 			}
 			this.rebalance();
+			return;
+		}
+
+		if (packet.length > 0 && packet.readUInt8(0) === MESSAGE_EVENT_MOVEMENT) {
+			if (packet.length !== 8 || !this.available.get(client)) {
+				return;
+			}
+			const eventId = packet.readUInt16LE(1);
+			const clientId = packet.readUInt32LE(3);
+			const movement = packet.readUInt8(7);
+			if (eventId === 0 || clientId !== client.connectionId || movement > 2) {
+				return;
+			}
+			if (movement !== 0
+					&& !(this.eligible.get(client).get(eventId) & CAPABILITY_POSITION)) {
+				return;
+			}
+
+			const key = `${clientId}:${eventId}`;
+			if (movement === 0) {
+				if (this.movementIntents.delete(key)) {
+					this.broadcastMovementIntent(client, packet);
+				}
+				return;
+			}
+
+			const retainedPacket = Buffer.from(packet);
+			const existing = this.movementIntents.get(key);
+			if (existing && existing.packet.equals(retainedPacket)) {
+				return;
+			}
+			this.movementIntents.set(key, { client, packet: retainedPacket });
+			this.broadcastMovementIntent(client, retainedPacket);
 			return;
 		}
 
@@ -272,6 +313,31 @@ class NpcSyncModule {
 		const channel = channelForState(state.readUInt8(3));
 		const owner = this.owners.get(controlKey(state.readUInt16LE(1), channel));
 		client.sendMDataPacket(MData.make(owner || client, NPC_SYNC_SLOT, state, MData.scope.map), forceEcho);
+	}
+
+	clearMovementIntents(client) {
+		for (const [key, intent] of this.movementIntents) {
+			if (intent.client !== client) {
+				continue;
+			}
+			this.movementIntents.delete(key);
+			const packet = Buffer.from(intent.packet);
+			packet.writeUInt8(0, 7);
+			this.broadcastMovementIntent(client, packet);
+		}
+	}
+
+	broadcastMovementIntent(client, packet) {
+		for (const recipient of this.members) {
+			this.sendMovementIntent(recipient, client, packet);
+		}
+	}
+
+	sendMovementIntent(recipient, source, packet) {
+		recipient.sendMDataPacket(
+			MData.make(source, NPC_SYNC_SLOT, packet, MData.scope.map),
+			true
+		);
 	}
 }
 

@@ -64,6 +64,15 @@ function capabilitiesPacket(eventId, capabilities) {
 	return packet;
 }
 
+function movementIntentPacket(eventId, clientId, movement) {
+	const packet = Buffer.alloc(8);
+	packet.writeUInt8(5, 0);
+	packet.writeUInt16LE(eventId, 1);
+	packet.writeUInt32LE(clientId, 3);
+	packet.writeUInt8(movement, 7);
+	return packet;
+}
+
 function advertise(npcSync, client, eventIds, capabilities = 3) {
 	npcSync.processPacket(client, availabilityPacket(true));
 	for (const eventId of eventIds) {
@@ -182,6 +191,43 @@ test("dropping position eligibility reassigns only movement control", () => {
 	const update = makePosition(7, 11);
 	npcSync.processPacket(newPositionOwner, update);
 	assert.deepEqual(getSubtypePackets(previousPositionOwner, 2).at(-1).blob, update);
+});
+
+test("relays and retains per-client movement intents and clears them when unavailable", () => {
+	const first = makeClient(35);
+	const second = makeClient(36);
+	const mapServer = { id: 6, clients: { 35: first, 36: second } };
+	const npcSync = new NpcSyncModule(mapServer);
+	npcSync.clientJoined(first);
+	npcSync.clientJoined(second);
+	advertise(npcSync, first, [7], 1);
+
+	const intent = movementIntentPacket(7, first.connectionId, 1);
+	npcSync.processPacket(first, intent);
+	assert.deepEqual(getSubtypePackets(second, 5).at(-1).blob, intent);
+
+	const updatedIntent = movementIntentPacket(7, first.connectionId, 2);
+	npcSync.processPacket(first, updatedIntent);
+	assert.deepEqual(getSubtypePackets(second, 5).at(-1).blob, updatedIntent);
+
+	const late = makeClient(37);
+	mapServer.clients[37] = late;
+	npcSync.clientJoined(late);
+	assert.deepEqual(getSubtypePackets(late, 5).at(-1).blob, updatedIntent);
+
+	npcSync.processPacket(first, movementIntentPacket(7, second.connectionId, 2));
+	assert.equal(getSubtypePackets(second, 5).length, 2);
+
+	npcSync.processPacket(first, availabilityPacket(false));
+	const cleared = getSubtypePackets(second, 5).at(-1).blob;
+	assert.equal(cleared.readUInt16LE(1), 7);
+	assert.equal(cleared.readUInt32LE(3), first.connectionId);
+	assert.equal(cleared.readUInt8(7), 0);
+
+	const latest = makeClient(38);
+	mapServer.clients[38] = latest;
+	npcSync.clientJoined(latest);
+	assert.equal(getSubtypePackets(latest, 5).length, 0);
 });
 
 test("rejects malformed binary fields with diagnostic detail", () => {
