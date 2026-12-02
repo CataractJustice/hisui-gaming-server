@@ -21,6 +21,8 @@ When running, the server exposes:
 
 Game routes are discovered automatically from the `frontend/games/` directory. Adding a new game folder makes its route available immediately (no backend code changes required).
 
+Place shared character sprites as `.png` or `.xyz` files in `frontend/CustomCharSets/`. The server adds them to every game's `/games/<game>/index.json` response and serves them under `/games/<game>/CharSet/` without changing game files.
+
 ## User lookup API
 
 Resolve a user's display name from their 64-bit account id (the value returned by

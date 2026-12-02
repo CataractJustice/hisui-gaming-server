@@ -12,6 +12,9 @@ const GameServer = require('./gameserver');
 const conf = require('../conf/conf');
 const authRoutes = require('./auth-routes');
 const { validateSession } = require('./database');
+const {
+	getCustomCharsets,
+} = require('./custom-charsets');
 
 class MainServer {
 	gameservers;
@@ -118,6 +121,59 @@ class MainServer {
 			res.set('Pragma', 'no-cache');
 			res.set('Expires', '0');
 			res.json(response);
+		});
+
+		app.get('/games/:gameId/index.json', (req, res, next) => {
+			const gameId = req.params.gameId;
+			if (!this.#isValidGame(gameId)) return next();
+
+			const indexPath = path.join(this.#frontendPath, 'games', gameId, 'index.json');
+			fs.readFile(indexPath, 'utf8', (readError, contents) => {
+				if (readError) {
+					if (readError.code === 'ENOENT') return next();
+					LogHelper.warn(`Could not read game index for ${gameId}: ${readError.message}`);
+					return res.status(500).type('text/plain').send('Could not read game index');
+				}
+
+				let gameIndex;
+				try {
+					gameIndex = JSON.parse(contents);
+				} catch (parseError) {
+					LogHelper.warn(`Could not parse game index for ${gameId}: ${parseError.message}`);
+					return res.status(500).type('text/plain').send('Could not parse game index');
+				}
+
+				try {
+					const customCharsets = getCustomCharsets(
+						path.join(this.#frontendPath, 'CustomCharSets')
+					);
+					Object.assign(gameIndex.cache.charset, customCharsets);
+				} catch (error) {
+					LogHelper.warn(`Could not add custom charsets to game ${gameId}: ${error.message}`);
+					return res.status(500).type('text/plain').send('Could not process game index');
+				}
+
+				res.json(gameIndex);
+			});
+		});
+
+		app.get('/games/:gameId/CharSet/:filename', (req, res, next) => {
+			const gameId = req.params.gameId;
+			if (!this.#isValidGame(gameId)) return next();
+
+			const filename = req.params.filename;
+			if (path.basename(filename) !== filename || filename.includes('\\')) return next();
+			const gameCharsetPath = path.join(this.#frontendPath, 'games', gameId, 'CharSet', filename);
+			try {
+				if (fs.statSync(gameCharsetPath).isFile()) return next();
+			} catch (error) {
+				if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') {
+					LogHelper.warn(`Could not check game charset ${gameId}/${filename}: ${error.message}`);
+					return res.status(500).type('text/plain').send('Could not read game charset');
+				}
+			}
+
+			res.sendFile(path.join(this.#frontendPath, `CustomCharSets/${req.params.filename}`));
 		});
 
 		// Account info page: /account (own) and /account/<id> (public profile)
