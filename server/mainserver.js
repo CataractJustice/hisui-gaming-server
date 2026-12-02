@@ -166,6 +166,10 @@ class MainServer {
 	onMessage(client, req) {
 		let data = req.data;
 		if(typeof data === "string") return;
+		if (!Buffer.isBuffer(data) || data.length === 0) {
+			LogHelper.warn(`Client ${client.connectionId} sent an empty or invalid packet`);
+			return;
+		}
 		let type = data.readUint8(0);
 		switch(type) {
 			case 0:

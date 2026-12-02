@@ -163,24 +163,33 @@ The types are
 | 0 | Player connected |
 | 1 | Player joined current map |
 | 2 | Player disconnected or left current map |
-| 3 | Player data packet |
+| 3 | Player data batch |
 | 4 | Id of your player |
 
 Player connected/joined/disconnected/"my id" packets
 |Type|Byte offset|Description|
 |---|---|---|
 |UInt8|0|Packet type|
-|UInt32|1|Player id|
+|UInt64 LE|1|Player account id|
+|UInt32 LE|9|Recipient map number for connect/in-map/disconnect packets|
 
-Player data packet structure
+Connect/in-map/disconnect packets are 13 bytes total. ID packets contain the
+type and a UInt64 LE player id (9 bytes total).
+
+Player data batch structure
 |Type|Byte offset|Description|
 |---|---|---|
 |UInt8|0|Packet type|
 |UInt8|1|Broadcast scope|
-|UInt64|2|Data owner's account id|
-|UInt32|10|Map number|
-|UInt16|14|Data slot|
-|Blob|16|Stored data|
+|UInt64 LE|2|Data owner's account id|
+|UInt32 LE|10|Recipient map number|
+|UInt16 LE|14|Record count (nonzero)|
+|Repeated|16|Records: UInt16 LE data slot, UInt16 LE payload length, payload bytes|
+
+The scope, owner, and recipient map apply to every record in the batch. The
+server batches contiguous records with matching metadata and sends them after
+the current message-processing turn. A server batch is limited to 65,535
+records and 1 MiB.
 
 ### Client-to-Server packets
 All client-to-server packets start with a single byte that specify its type
@@ -199,12 +208,19 @@ Connect to another map
 
 Broadcast/Store data
 
-|Type|Byte offset|Description|
+|Field|Encoding|Description|
 |---|---|---|
-|UInt8|0|Packet type|
-|UInt8|1|Flags mask|
-|UInt16|2|Data slot|
-|Blob|4|Any data that should be stored/broadcasted|
+|Packet type|UInt8|Value 1|
+|Group|Repeated until end of message|UInt8 flags, UInt16 LE data slot, UInt8 record count (nonzero), then that many records|
+|Record|Repeated per group|UInt16 LE payload length followed by that many payload bytes|
+
+The client queues data for four game frames by default (`batchingFrames = 4`),
+then sends the queued groups in one WebSocket message. Records are grouped by
+contiguous matching flags and slot without reordering. Payload lengths are
+limited to 65,535 bytes; groups contain at most 255 records. A batch is limited
+to 65,535 total records and 1 MiB. Oversized messages are split at record
+boundaries; control packets remain separate and may flush pending data to
+preserve order.
 
 ## Dependencies
 

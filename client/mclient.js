@@ -1,8 +1,12 @@
+const WebSocket = require('ws');
 const MData = require('../multplayerdata/mdata');
 const BufferBuilder = require('../bufferbuilder');
 const config = require('../conf/conf');
 const LogHelper = require('../loghelper');
 const { validateSession } = require('../server/database');
+
+const MAX_DATA_BATCH_BYTES = 1024 * 1024;
+const MAX_DATA_PAYLOAD_LENGTH = 0xffff;
 
 let lastConnectionId = 1;
 
@@ -24,6 +28,8 @@ class MClient {
 	#game;
 	#map;
 	#server;
+	#pendingMData = [];
+	#mdataFlushScheduled = false;
 	mdata;
 
 	constructor(wsConnection, request, server) {
@@ -96,6 +102,7 @@ class MClient {
 	}
 
 	sendConnectPacket(client) {
+		this.#flushMDataPackets();
 		let buffer = new BufferBuilder();
 		buffer.addUint8Array([PacketType.connect]);
 		const accountId = client.accountId ? BigInt(client.accountId) : BigInt(0);
@@ -106,6 +113,7 @@ class MClient {
 	}
 
 	sendInMapPacket(client) {
+		this.#flushMDataPackets();
 		let buffer = new BufferBuilder();
 		buffer.addUint8Array([PacketType.inmap]);
 		const accountId = client.accountId ? BigInt(client.accountId) : BigInt(0);
@@ -117,18 +125,101 @@ class MClient {
 
 	sendMDataPacket(mdataSlot, forceEcho = false) {
 		if((mdataSlot.owner.connectionId == this.#connectionId) && !config.echo && !forceEcho) return;
-		let buffer = new BufferBuilder();
-		buffer.addUint8Array([PacketType.mdata, mdataSlot.scope]);
-		const ownerAccountId = mdataSlot.owner.accountId ? BigInt(mdataSlot.owner.accountId) : BigInt(0);
-		buffer.addUint64Array([ownerAccountId]);
-		buffer.addUint32Array([this.#mapId]);
-		buffer.addUint16Array([mdataSlot.slot]);
-		buffer.addBuffer(mdataSlot.blob);
-		this.ws.send(buffer.get());
+		if (!Buffer.isBuffer(mdataSlot.blob)) {
+			LogHelper.warn(`Rejected outgoing data slot ${mdataSlot.slot} with a non-buffer payload`);
+			return;
+		}
+		if (mdataSlot.blob.length > config.rules.mdata.maxSlotDataSize) {
+			LogHelper.warn(`Rejected outgoing data slot ${mdataSlot.slot}: payload exceeds ${config.rules.mdata.maxSlotDataSize} bytes`);
+			return;
+		}
+		if (mdataSlot.blob.length > MAX_DATA_PAYLOAD_LENGTH) {
+			LogHelper.warn(`Rejected outgoing data slot ${mdataSlot.slot}: payload exceeds the 16-bit wire limit`);
+			return;
+		}
+		this.#pendingMData.push({
+			scope: mdataSlot.scope,
+			ownerAccountId: mdataSlot.owner.accountId ? BigInt(mdataSlot.owner.accountId) : BigInt(0),
+			mapId: this.#mapId,
+			slot: mdataSlot.slot,
+			blob: mdataSlot.blob
+		});
+		this.#scheduleMDataFlush();
+	}
+
+	#scheduleMDataFlush() {
+		if (this.#mdataFlushScheduled) return;
+		this.#mdataFlushScheduled = true;
+		setImmediate(() => {
+			this.#mdataFlushScheduled = false;
+			this.#flushMDataPackets();
+		});
+	}
+
+	#flushMDataPackets() {
+		if (this.#pendingMData.length === 0) return;
+		if (this.#wsConnection.readyState !== WebSocket.OPEN) {
+			LogHelper.warn(`Discarding ${this.#pendingMData.length} queued data packets for a closed WebSocket`);
+			this.#pendingMData = [];
+			return;
+		}
+
+		const pending = this.#pendingMData;
+		this.#pendingMData = [];
+		let packetIndex = 0;
+		while (packetIndex < pending.length) {
+			const first = pending[packetIndex];
+			const headerSize = 16;
+			let groupEnd = packetIndex;
+			let batchSize = headerSize;
+			while (
+				groupEnd < pending.length &&
+				groupEnd - packetIndex < 0xffff
+			) {
+				const record = pending[groupEnd];
+				if (
+					record.scope !== first.scope ||
+					record.ownerAccountId !== first.ownerAccountId ||
+					record.mapId !== first.mapId
+				) {
+					break;
+				}
+				const recordSize = 4 + record.blob.length;
+				if (batchSize + recordSize > MAX_DATA_BATCH_BYTES) break;
+				batchSize += recordSize;
+				groupEnd++;
+			}
+
+			if (groupEnd === packetIndex) {
+				LogHelper.warn("Unable to encode outgoing data batch within the message size limit");
+				packetIndex++;
+				continue;
+			}
+
+			const count = groupEnd - packetIndex;
+			const buffer = Buffer.alloc(batchSize);
+			buffer.writeUInt8(PacketType.mdata, 0);
+			buffer.writeUInt8(first.scope, 1);
+			buffer.writeBigUInt64LE(first.ownerAccountId, 2);
+			buffer.writeUInt32LE(first.mapId, 10);
+			buffer.writeUInt16LE(count, 14);
+
+			let offset = headerSize;
+			for (let i = packetIndex; i < groupEnd; i++) {
+				const record = pending[i];
+				buffer.writeUInt16LE(record.slot, offset);
+				buffer.writeUInt16LE(record.blob.length, offset + 2);
+				record.blob.copy(buffer, offset + 4);
+				offset += 4 + record.blob.length;
+			}
+			this.#wsConnection.send(buffer);
+			packetIndex = groupEnd;
+		}
 	}
 	
 	echoId() 
 	{
+		this.#flushMDataPackets();
 		let buffer = new BufferBuilder();
 		buffer.addUint8Array([PacketType.id]);
 		const accountId = this.accountId ? BigInt(this.accountId) : BigInt(this.connectionId);
@@ -148,6 +239,7 @@ class MClient {
 	}
 
 	sendDisconnectPacket(client) {
+		this.#flushMDataPackets();
 		let buffer = new BufferBuilder();
 		buffer.addUint8Array([PacketType.disconnect]);
 		const accountId = client.accountId ? BigInt(client.accountId) : BigInt(0);

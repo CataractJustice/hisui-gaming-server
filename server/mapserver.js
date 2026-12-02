@@ -2,6 +2,10 @@ const MData = require("../multplayerdata/mdata");
 const config = require('../conf/conf');
 const LogHelper = require("../loghelper");
 const { NpcSyncModule } = require("./modules/npc-sync");
+
+const MAX_DATA_BATCH_BYTES = 1024 * 1024;
+const MAX_DATA_BATCH_RECORDS = 0xffff;
+
 class MapServer {
 	clients;
 	gameserver;
@@ -18,7 +22,15 @@ class MapServer {
 	}
 
 	processPacket(client, data) {
-		let packet = this.parsePacket(data);
+		const packets = this.parsePacketBatch(data);
+		if (!packets) return;
+
+		for (const packet of packets) {
+			this.processDataPacket(client, packet);
+		}
+	}
+
+	processDataPacket(client, packet) {
 		if(packet.slot > config.rules.mdata.maxSlot)
 		{
 			LogHelper.warn(`Client ${client.connectionId} send data with slot id to lange, max allowed is ${config.rules.mdata.maxSlot} received is ${packet.slot}`);	
@@ -62,20 +74,7 @@ class MapServer {
 		}
 	}
 
-	parsePacket(data) {
-		/*
-		::packet format::
-		[0]handle flags:
-		0 - broadcast for map
-		1 - broadcast for game
-		2 - broadcast for server
-		3 - save for player
-		4 - save for map
-		5 - save for game
-		6 - save for server
-		[1]slot
-		[2...]slot data
-		*/
+	parsePacketBatch(data) {
 		const flagsMap = {
 			broadcastForMap: 0,//1
 			broadcastForGame: 1,//2
@@ -85,15 +84,58 @@ class MapServer {
 			saveForGame: 5,//32
 			saveForServer: 6//64
 		}
-		
-		let flagsByte = data.readUint8(0);
-		let flags = {};
 
-		for(let flag in flagsMap) {
-			flags[flag] = flagsByte & (1 << flagsMap[flag]);
+		if (!Buffer.isBuffer(data) || data.length === 0 || data.length >= MAX_DATA_BATCH_BYTES) {
+			LogHelper.warn("Rejected empty, invalid, or oversized client data batch");
+			return null;
 		}
 
-		return {flags: flags, slot: data.readUint16LE(1), data: data.slice(3)}
+		const packets = [];
+		let offset = 0;
+		while (offset < data.length) {
+			if (data.length - offset < 4) {
+				LogHelper.warn("Rejected truncated client data batch group header");
+				return null;
+			}
+
+			const flagsByte = data.readUInt8(offset);
+			const slot = data.readUInt16LE(offset + 1);
+			const count = data.readUInt8(offset + 3);
+			offset += 4;
+			if (count === 0) {
+				LogHelper.warn("Rejected empty client data batch group");
+				return null;
+			}
+
+			const flags = {};
+			for (const flag in flagsMap) {
+				flags[flag] = flagsByte & (1 << flagsMap[flag]);
+			}
+
+			for (let i = 0; i < count; i++) {
+				if (data.length - offset < 2) {
+					LogHelper.warn("Rejected truncated client data batch payload length");
+					return null;
+				}
+				const payloadLength = data.readUInt16LE(offset);
+				offset += 2;
+				if (payloadLength > data.length - offset) {
+					LogHelper.warn("Rejected truncated client data batch payload");
+					return null;
+				}
+				if (packets.length >= MAX_DATA_BATCH_RECORDS) {
+					LogHelper.warn("Rejected client data batch with too many records");
+					return null;
+				}
+				packets.push({
+					flags,
+					slot,
+					data: data.subarray(offset, offset + payloadLength)
+				});
+				offset += payloadLength;
+			}
+		}
+		return packets;
 	}
 
 	connectClient(client) {
