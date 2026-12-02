@@ -12,6 +12,17 @@ const PacketSlot = Object.freeze({
 	eventOwnershipReleaseAll: 27
 });
 
+const packetNames = Object.freeze({
+	[PacketSlot.eventWalk]: "eventwalk",
+	[PacketSlot.eventWalkAway]: "eventwalkaway",
+	[PacketSlot.eventWalkTowards]: "eventwalktowards",
+	[PacketSlot.eventWalkRandom]: "eventwalkrandom",
+	[PacketSlot.eventOwnershipRequest]: "eventownershiprequest",
+	[PacketSlot.eventOwnership]: "eventownership",
+	[PacketSlot.eventOwnershipRelease]: "eventownershiprelease",
+	[PacketSlot.eventOwnershipReleaseAll]: "eventownershipreleaseall"
+});
+
 const handledSlots = new Set([
 	PacketSlot.eventWalk,
 	PacketSlot.eventWalkAway,
@@ -37,10 +48,12 @@ class NpcSyncModule {
 
 	clientJoined(client) {
 		this.clients.add(client);
+		this.logNpcEvent(`client joined id=${client.connectionId} map=${this.mapServer.id}`);
 	}
 
 	clientLeft(client) {
 		this.clients.delete(client);
+		this.logNpcEvent(`client left id=${client.connectionId} map=${this.mapServer.id}`);
 
 		const changedEvents = [];
 		for (const [eventId, requesters] of this.requests) {
@@ -58,6 +71,7 @@ class NpcSyncModule {
 			LogHelper.warn(`Rejected NPC sync packet with invalid data for slot ${slot}`);
 			return;
 		}
+		this.logNpcPacket("received", client, slot, data);
 
 		switch (slot) {
 			case PacketSlot.eventOwnershipRequest:
@@ -145,6 +159,9 @@ class NpcSyncModule {
 		if (previousOwner === nextOwner) {
 			return;
 		}
+		this.logNpcEvent(
+			`ownership event=${eventId} from=${previousOwner?.connectionId ?? "none"} to=${nextOwner?.connectionId ?? "none"}`
+		);
 		if (previousOwner && this.clients.has(previousOwner)) {
 			this.sendEventPacket(previousOwner, PacketSlot.eventOwnershipRelease, eventId);
 		}
@@ -191,6 +208,7 @@ class NpcSyncModule {
 	}
 
 	broadcastEventPacket(client, slot, data) {
+		this.logNpcPacket("broadcast", client, slot, data);
 		this.mapServer.broadcastMData(
 			MData.make(client, slot, Buffer.from(data), MData.scope.map)
 		);
@@ -199,10 +217,33 @@ class NpcSyncModule {
 	sendEventPacket(client, slot, eventId) {
 		const data = Buffer.alloc(2);
 		data.writeUInt16LE(eventId, 0);
+		this.logNpcPacket("send", client, slot, data, `destination=${client.connectionId}`);
 		client.sendMDataPacket(
 			MData.make(client, slot, data, MData.scope.map),
 			true
 		);
+	}
+
+	logNpcPacket(direction, client, slot, data, extra = "") {
+		if (!LogHelper.npcVerbose) {
+			return;
+		}
+		const packetName = packetNames[slot] || "unknown";
+		const event = data.length >= 2 ? ` event=${data.readUInt16LE(0)}` : "";
+		let position = "";
+		if (slot === PacketSlot.eventWalk && data.length === 6) {
+			position = ` position=${data.readUInt16LE(2)},${data.readUInt16LE(4)}`;
+		}
+		const suffix = extra ? ` ${extra}` : "";
+		LogHelper.log(
+			`[NPC sync] ${direction} client=${client.connectionId} map=${this.mapServer.id} packet=${packetName}(${slot}) bytes=${data.length} payload=${data.toString("hex")}${event}${position}${suffix}`
+		);
+	}
+
+	logNpcEvent(message) {
+		if (LogHelper.npcVerbose) {
+			LogHelper.log(`[NPC sync] ${message}`);
+		}
 	}
 }
 
