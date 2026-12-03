@@ -106,8 +106,8 @@ class NpcSyncModule {
 				this.relayEventMovement(client, slot, data);
 				break;
 			case PacketSlot.eventZChange:
-				if (!this.hasExactLength(slot, data, 4)) return;
-				this.reportEventZChange(client, data.readUInt16LE(0), data.readUInt16LE(2));
+				if (!this.hasExactLength(slot, data, 3)) return;
+				this.reportEventZChange(client, data.readUInt16LE(0), data.readUInt8(2));
 				break;
 			case PacketSlot.eventWalkAway:
 			case PacketSlot.eventWalkTowards:
@@ -231,16 +231,16 @@ class NpcSyncModule {
 		}
 		layers.set(eventId, layer);
 		this.logNpcEvent(`event layer change event=${eventId} layer=${layer}`);
-		const data = Buffer.alloc(4);
+		const data = Buffer.alloc(3);
 		data.writeUInt16LE(eventId, 0);
-		data.writeUInt16LE(layer, 2);
+		data.writeUInt8(layer, 2);
 		this.broadcastEventPacket(client, PacketSlot.eventZChange, data);
 	}
 
 	sendEventLayerPacket(destinationClient, ownerClient, eventId, layer) {
-		const data = Buffer.alloc(4);
+		const data = Buffer.alloc(3);
 		data.writeUInt16LE(eventId, 0);
-		data.writeUInt16LE(layer, 2);
+		data.writeUInt8(layer, 2);
 		this.logNpcPacket("send", destinationClient, PacketSlot.eventZChange, data, `destination=${destinationClient.connectionId}`);
 		destinationClient.sendMDataPacket(
 			MData.make(ownerClient, PacketSlot.eventZChange, data, MData.scope.map),
@@ -276,8 +276,8 @@ class NpcSyncModule {
 			position = ` position=${data.readUInt16LE(2)},${data.readUInt16LE(4)}`;
 		}
 		let layerInfo = "";
-		if (slot === PacketSlot.eventZChange && data.length === 4) {
-			layerInfo = ` layer=${data.readUInt16LE(2)}`;
+		if (slot === PacketSlot.eventZChange && data.length === 3) {
+			layerInfo = ` layer=${data.readUInt8(2)}`;
 		}
 		const suffix = extra ? ` ${extra}` : "";
 		LogHelper.log(
