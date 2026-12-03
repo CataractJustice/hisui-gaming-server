@@ -43,8 +43,8 @@ class NpcSyncModule {
 		this.clients = new Set();
 		this.requests = new Map();
 		this.owners = new Map();
-		// Events that have crossed the below/above layer boundary (either way).
-		this.occluderEvents = new Set();
+		// Event layers per player: client -> Map<eventId, layer>
+		this.eventLayers = new Map();
 	}
 
 	isSlotHandledByThisModule(slot) {
@@ -54,15 +54,18 @@ class NpcSyncModule {
 	clientJoined(client) {
 		this.clients.add(client);
 		this.logNpcEvent(`client joined id=${client.connectionId} map=${this.mapServer.id}`);
-		// Bring the new client up to date about events that can occlude the player.
-		for (const eventId of this.occluderEvents) {
-			this.sendEventPacket(client, PacketSlot.eventZChange, eventId);
+		// Send all event layers from all players currently in the map to the new client
+		for (const [ownerClient, layers] of this.eventLayers) {
+			for (const [eventId, layer] of layers) {
+				this.sendEventLayerPacket(client, ownerClient, eventId, layer);
+			}
 		}
 	}
 
 	clientLeft(client) {
 		this.clients.delete(client);
 		this.logNpcEvent(`client left id=${client.connectionId} map=${this.mapServer.id}`);
+		this.eventLayers.delete(client);
 
 		const changedEvents = [];
 		for (const [eventId, requesters] of this.requests) {
@@ -103,8 +106,8 @@ class NpcSyncModule {
 				this.relayEventMovement(client, slot, data);
 				break;
 			case PacketSlot.eventZChange:
-				if (!this.hasExactLength(slot, data, 2)) return;
-				this.reportEventZChange(client, data.readUInt16LE(0));
+				if (!this.hasExactLength(slot, data, 4)) return;
+				this.reportEventZChange(client, data.readUInt16LE(0), data.readUInt16LE(2));
 				break;
 			case PacketSlot.eventWalkAway:
 			case PacketSlot.eventWalkTowards:
@@ -220,17 +223,29 @@ class NpcSyncModule {
 		this.broadcastEventPacket(client, slot, data);
 	}
 
-	reportEventZChange(client, eventId) {
-		// Only the first notification per event matters; late joiners are
-		// populated from the stored set in clientJoined.
-		if (this.occluderEvents.has(eventId)) {
-			return;
+	reportEventZChange(client, eventId, layer) {
+		let layers = this.eventLayers.get(client);
+		if (!layers) {
+			layers = new Map();
+			this.eventLayers.set(client, layers);
 		}
-		this.occluderEvents.add(eventId);
-		this.logNpcEvent(`event above player event=${eventId}`);
-		const data = Buffer.alloc(2);
+		layers.set(eventId, layer);
+		this.logNpcEvent(`event layer change event=${eventId} layer=${layer}`);
+		const data = Buffer.alloc(4);
 		data.writeUInt16LE(eventId, 0);
+		data.writeUInt16LE(layer, 2);
 		this.broadcastEventPacket(client, PacketSlot.eventZChange, data);
+	}
+
+	sendEventLayerPacket(destinationClient, ownerClient, eventId, layer) {
+		const data = Buffer.alloc(4);
+		data.writeUInt16LE(eventId, 0);
+		data.writeUInt16LE(layer, 2);
+		this.logNpcPacket("send", destinationClient, PacketSlot.eventZChange, data, `destination=${destinationClient.connectionId}`);
+		destinationClient.sendMDataPacket(
+			MData.make(ownerClient, PacketSlot.eventZChange, data, MData.scope.map),
+			true
+		);
 	}
 
 	broadcastEventPacket(client, slot, data) {
@@ -260,9 +275,13 @@ class NpcSyncModule {
 		if (slot === PacketSlot.eventWalk && data.length === 6) {
 			position = ` position=${data.readUInt16LE(2)},${data.readUInt16LE(4)}`;
 		}
+		let layerInfo = "";
+		if (slot === PacketSlot.eventZChange && data.length === 4) {
+			layerInfo = ` layer=${data.readUInt16LE(2)}`;
+		}
 		const suffix = extra ? ` ${extra}` : "";
 		LogHelper.log(
-			`[NPC sync] ${direction} client=${client.connectionId} map=${this.mapServer.id} packet=${packetName}(${slot}) bytes=${data.length} payload=${data.toString("hex")}${event}${position}${suffix}`
+			`[NPC sync] ${direction} client=${client.connectionId} map=${this.mapServer.id} packet=${packetName}(${slot}) bytes=${data.length} payload=${data.toString("hex")}${event}${position}${layerInfo}${suffix}`
 		);
 	}
 
