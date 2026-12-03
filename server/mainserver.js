@@ -15,6 +15,7 @@ const { validateSession } = require('./database');
 const {
 	getCustomCharsets,
 } = require('./custom-charsets');
+const selectGamePage = require('./game-page');
 
 class MainServer {
 	gameservers;
@@ -192,7 +193,13 @@ class MainServer {
 				return next();
 			}
 			if (this.#isValidGame(gameName)) {
-				return res.sendFile(path.join(this.#frontendPath, 'game.html'));
+				res.vary('User-Agent');
+				res.vary('Sec-CH-UA-Mobile');
+				const page = selectGamePage(
+					req.get('user-agent'),
+					req.get('sec-ch-ua-mobile')
+				);
+				return res.sendFile(path.join(this.#frontendPath, page));
 			}
 			res.status(404).type('text/plain').send('Game not found');
 		});

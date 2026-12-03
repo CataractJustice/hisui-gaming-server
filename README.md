@@ -10,7 +10,7 @@ When running, the server exposes:
 | URL | Description |
 |---|---|
 | `/` | Game selection page (player counts, game cards) |
-| `/<game>/` | Dedicated player page for that game |
+| `/<game>/` | Dedicated player page for that game; mobile browsers receive the touch-first page automatically |
 | `/account` | Your own account info page (total playtime, private guest UUID) |
 | `/account/<id>` | Public profile of another player by 64-bit account id |
 | `/api/players` | JSON API for total/game player counts |
@@ -20,6 +20,8 @@ When running, the server exposes:
 | `/src/*`, `/styles/*`, `/games/*`, `*.wasm`, etc. | Frontend static assets |
 
 Game routes are discovered automatically from the `frontend/games/` directory. Adding a new game folder makes its route available immediately (no backend code changes required).
+
+Game-page selection uses the browser's user-agent string and `Sec-CH-UA-Mobile` client hint. The mobile page still supports `/<game>/` paths directly, and can also be opened explicitly at `/mobile-game.html?game=<game>`.
 
 Place shared character sprites as `.png` or `.xyz` files in `frontend/CustomCharSets/`. The server adds them to every game's `/games/<game>/index.json` response and serves them under `/games/<game>/CharSet/` without changing game files.
 
