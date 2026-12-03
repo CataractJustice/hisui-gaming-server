@@ -9,7 +9,8 @@ const PacketSlot = Object.freeze({
 	eventOwnershipRequest: 24,
 	eventOwnership: 25,
 	eventOwnershipRelease: 26,
-	eventOwnershipReleaseAll: 27
+	eventOwnershipReleaseAll: 27,
+	eventZChange: 29
 });
 
 const packetNames = Object.freeze({
@@ -20,7 +21,8 @@ const packetNames = Object.freeze({
 	[PacketSlot.eventOwnershipRequest]: "eventownershiprequest",
 	[PacketSlot.eventOwnership]: "eventownership",
 	[PacketSlot.eventOwnershipRelease]: "eventownershiprelease",
-	[PacketSlot.eventOwnershipReleaseAll]: "eventownershipreleaseall"
+	[PacketSlot.eventOwnershipReleaseAll]: "eventownershipreleaseall",
+	[PacketSlot.eventZChange]: "eventzchange"
 });
 
 const handledSlots = new Set([
@@ -31,7 +33,8 @@ const handledSlots = new Set([
 	PacketSlot.eventOwnershipRequest,
 	PacketSlot.eventOwnership,
 	PacketSlot.eventOwnershipRelease,
-	PacketSlot.eventOwnershipReleaseAll
+	PacketSlot.eventOwnershipReleaseAll,
+	PacketSlot.eventZChange
 ]);
 
 class NpcSyncModule {
@@ -40,6 +43,8 @@ class NpcSyncModule {
 		this.clients = new Set();
 		this.requests = new Map();
 		this.owners = new Map();
+		// Events that have crossed the below/above layer boundary (either way).
+		this.occluderEvents = new Set();
 	}
 
 	isSlotHandledByThisModule(slot) {
@@ -49,6 +54,10 @@ class NpcSyncModule {
 	clientJoined(client) {
 		this.clients.add(client);
 		this.logNpcEvent(`client joined id=${client.connectionId} map=${this.mapServer.id}`);
+		// Bring the new client up to date about events that can occlude the player.
+		for (const eventId of this.occluderEvents) {
+			this.sendEventPacket(client, PacketSlot.eventZChange, eventId);
+		}
 	}
 
 	clientLeft(client) {
@@ -92,6 +101,10 @@ class NpcSyncModule {
 			case PacketSlot.eventWalk:
 				if (!this.hasExactLength(slot, data, 6)) return;
 				this.relayEventMovement(client, slot, data);
+				break;
+			case PacketSlot.eventZChange:
+				if (!this.hasExactLength(slot, data, 2)) return;
+				this.reportEventZChange(client, data.readUInt16LE(0));
 				break;
 			case PacketSlot.eventWalkAway:
 			case PacketSlot.eventWalkTowards:
@@ -205,6 +218,19 @@ class NpcSyncModule {
 			return;
 		}
 		this.broadcastEventPacket(client, slot, data);
+	}
+
+	reportEventZChange(client, eventId) {
+		// Only the first notification per event matters; late joiners are
+		// populated from the stored set in clientJoined.
+		if (this.occluderEvents.has(eventId)) {
+			return;
+		}
+		this.occluderEvents.add(eventId);
+		this.logNpcEvent(`event above player event=${eventId}`);
+		const data = Buffer.alloc(2);
+		data.writeUInt16LE(eventId, 0);
+		this.broadcastEventPacket(client, PacketSlot.eventZChange, data);
 	}
 
 	broadcastEventPacket(client, slot, data) {
