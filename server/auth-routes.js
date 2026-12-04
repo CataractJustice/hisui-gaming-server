@@ -317,3 +317,6 @@ router.get('/users/:id', (req, res) => {
 });
 
 module.exports = router;
+module.exports.requireAuth = requireAuth;
+module.exports.optionalAuth = optionalAuth;
+module.exports.getTokenFromRequest = getTokenFromRequest;

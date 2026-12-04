@@ -49,7 +49,8 @@ class GameServer {
 			const client = this.clients[id];
 			players.push({
 				id: client.accountId ? String(client.accountId) : `conn-${client.connectionId}`,
-				name: client.username || null
+				name: client.username || null,
+				accountType: client.accountType || 'anonymous'
 			});
 		}
 		return players;
@@ -63,7 +64,8 @@ class GameServer {
 			const client = map.clients[id];
 			players.push({
 				id: client.accountId ? String(client.accountId) : `conn-${client.connectionId}`,
-				name: client.username || null
+				name: client.username || null,
+				accountType: client.accountType || 'anonymous'
 			});
 		}
 		return players;

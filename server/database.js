@@ -52,6 +52,21 @@ function initializeSchema() {
             custom_data TEXT DEFAULT '{}',
             FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
         );
+
+        CREATE TABLE IF NOT EXISTS friendships (
+            id INTEGER PRIMARY KEY,
+            requester_id INTEGER NOT NULL,
+            addressee_id INTEGER NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('pending', 'accepted')),
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY (requester_id) REFERENCES accounts(id) ON DELETE CASCADE,
+            FOREIGN KEY (addressee_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_friendships_pair ON friendships(requester_id, addressee_id);
+        CREATE INDEX IF NOT EXISTS idx_friendships_requester ON friendships(requester_id);
+        CREATE INDEX IF NOT EXISTS idx_friendships_addressee ON friendships(addressee_id);
     `);
 }
 
@@ -419,6 +434,103 @@ function getGuestAccountTtlDays() {
     return process.env.GUEST_ACCOUNT_TTL_DAYS ? parseInt(process.env.GUEST_ACCOUNT_TTL_DAYS) : DEFAULT_GUEST_TTL_DAYS;
 }
 
+function getFriendships(accountId) {
+    const id = Number(accountId);
+    if (!Number.isFinite(id)) {
+        return { accepted: [], outgoing: [], incoming: [] };
+    }
+
+    const rows = db.prepare(`
+        SELECT requester_id, addressee_id, status
+        FROM friendships
+        WHERE requester_id = ? OR addressee_id = ?
+    `).all(id, id);
+
+    const accepted = [];
+    const outgoing = [];
+    const incoming = [];
+    for (const row of rows) {
+        const requester = Number(row.requester_id);
+        const addressee = Number(row.addressee_id);
+        if (row.status === 'accepted') {
+            accepted.push(requester === id ? addressee : requester);
+        } else if (requester === id) {
+            outgoing.push(addressee);
+        } else {
+            incoming.push(requester);
+        }
+    }
+    return { accepted, outgoing, incoming };
+}
+
+function createFriendRequest(requesterId, addresseeId) {
+    const requester = Number(requesterId);
+    const addressee = Number(addresseeId);
+    if (!Number.isFinite(requester) || !Number.isFinite(addressee)) {
+        throw new Error('Invalid account id');
+    }
+    if (requester === addressee) {
+        throw new Error('Cannot friend yourself');
+    }
+    if (!getAccountById(requester) || !getAccountById(addressee)) {
+        throw new Error('Account not found');
+    }
+
+    const existing = db.prepare(`
+        SELECT status FROM friendships
+        WHERE (requester_id = ? AND addressee_id = ?)
+           OR (requester_id = ? AND addressee_id = ?)
+    `).get(requester, addressee, addressee, requester);
+
+    if (existing) {
+        throw new Error(existing.status === 'accepted' ? 'Already friends' : 'Request already exists');
+    }
+
+    const timestamp = now();
+    db.prepare(`
+        INSERT INTO friendships (requester_id, addressee_id, status, created_at, updated_at)
+        VALUES (?, ?, 'pending', ?, ?)
+    `).run(requester, addressee, timestamp, timestamp);
+}
+
+function respondFriendRequest(accountId, requesterId, accept) {
+    const account = Number(accountId);
+    const requester = Number(requesterId);
+    if (!Number.isFinite(account) || !Number.isFinite(requester)) {
+        throw new Error('Invalid account id');
+    }
+
+    const request = db.prepare(`
+        SELECT id FROM friendships
+        WHERE requester_id = ? AND addressee_id = ? AND status = 'pending'
+    `).get(requester, account);
+
+    if (!request) {
+        throw new Error('Request not found');
+    }
+
+    if (accept) {
+        db.prepare('UPDATE friendships SET status = ?, updated_at = ? WHERE id = ?')
+            .run('accepted', now(), request.id);
+    } else {
+        db.prepare('DELETE FROM friendships WHERE id = ?').run(request.id);
+    }
+}
+
+function removeFriendship(accountId, otherId) {
+    const account = Number(accountId);
+    const other = Number(otherId);
+    if (!Number.isFinite(account) || !Number.isFinite(other)) {
+        throw new Error('Invalid account id');
+    }
+
+    db.prepare(`
+        DELETE FROM friendships
+        WHERE (requester_id = ? AND addressee_id = ?)
+           OR (requester_id = ? AND addressee_id = ?)
+    `).run(account, other, other, account);
+}
+
 module.exports = {
     db,
     createGuestAccount,
@@ -441,6 +553,10 @@ module.exports = {
     addPlaytime,
     cleanupExpiredGuests,
     getGuestAccountTtlDays,
+    getFriendships,
+    createFriendRequest,
+    respondFriendRequest,
+    removeFriendship,
     now,
     GUEST_TTL_MS,
     SESSION_TTL_MS

@@ -11,6 +11,7 @@ const MData = require('../multplayerdata/mdata');
 const GameServer = require('./gameserver');
 const conf = require('../conf/conf');
 const authRoutes = require('./auth-routes');
+const createFriendsRouter = require('./friends-routes');
 const { validateSession } = require('./database');
 const {
 	getCustomCharsets,
@@ -100,11 +101,24 @@ class MainServer {
 		return counts;
 	}
 
+	getOnlineAccountIds() {
+		const ids = new Set();
+		for(let name in this.gameservers) {
+			const clients = this.gameservers[name].clients;
+			for(let cid in clients) {
+				const accountId = clients[cid].accountId;
+				if(accountId) ids.add(String(accountId));
+			}
+		}
+		return ids;
+	}
+
 	#buildExpressApp() {
 		const app = express();
 		app.use(cookieParser());
 		app.use(express.json());
 		app.use('/api', authRoutes);
+		app.use('/api', createFriendsRouter(this));
 
 		app.get('/api/players', (req, res) => {
 			const game = req.query.game;
