@@ -124,6 +124,37 @@ class MainServer {
 			res.json(response);
 		});
 
+		app.get('/api/players/list', (req, res) => {
+			const game = req.query.game;
+			const scope = req.query.scope === 'map' ? 'map' : 'game';
+			const mapId = req.query.mapId !== undefined ? Number(req.query.mapId) : null;
+			let players = [];
+			if(game) {
+				const gs = this.gameservers[game];
+				if(gs) {
+					if(scope === 'map') {
+						// Map scope without a valid map id has no players.
+						if(mapId !== null && Number.isFinite(mapId)) {
+							players = gs.getMapPlayerList(mapId);
+						}
+					} else {
+						players = gs.getPlayerList();
+					}
+				}
+			}
+			res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+			res.set('Pragma', 'no-cache');
+			res.set('Expires', '0');
+			res.json({ scope, game: game || null, mapId: scope === 'map' ? mapId : null, players });
+		});
+
+		app.get('/api/friends', (req, res) => {
+			res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+			res.set('Pragma', 'no-cache');
+			res.set('Expires', '0');
+			res.json({ friends: [] });
+		});
+
 		app.get('/games/:gameId/index.json', (req, res, next) => {
 			const gameId = req.params.gameId;
 			if (!this.#isValidGame(gameId)) return next();

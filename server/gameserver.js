@@ -43,6 +43,32 @@ class GameServer {
 		return this.mapservers[id];
 	}
 
+	getPlayerList() {
+		const players = [];
+		for(let id in this.clients) {
+			const client = this.clients[id];
+			players.push({
+				id: client.accountId ? String(client.accountId) : `conn-${client.connectionId}`,
+				name: client.username || null
+			});
+		}
+		return players;
+	}
+
+	getMapPlayerList(mapId) {
+		const map = this.mapservers[mapId];
+		if(!map) return [];
+		const players = [];
+		for(let id in map.clients) {
+			const client = map.clients[id];
+			players.push({
+				id: client.accountId ? String(client.accountId) : `conn-${client.connectionId}`,
+				name: client.username || null
+			});
+		}
+		return players;
+	}
+
 	removeEmptyMap(mapServer) {
 		if (mapServer.clientCount === 0 && this.mapservers[mapServer.id] === mapServer) {
 			delete this.mapservers[mapServer.id];
