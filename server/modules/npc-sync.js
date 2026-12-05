@@ -102,7 +102,7 @@ class NpcSyncModule {
 				LogHelper.warn("Rejected client-sent NPC ownership notification");
 				break;
 			case PacketSlot.eventWalk:
-				if (!this.hasExactLength(slot, data, 6)) return;
+				if (!this.hasExactLength(slot, data, 4)) return;
 				this.relayEventMovement(client, slot, data);
 				break;
 			case PacketSlot.eventZChange:
@@ -215,7 +215,8 @@ class NpcSyncModule {
 	}
 
 	relayEventMovement(client, slot, data) {
-		const eventId = data.readUInt16LE(0);
+		const packed = data.readUInt32LE(0);
+		const eventId = packed & 0x3fff;
 		if (this.owners.get(eventId) !== client) {
 			LogHelper.warn(`Rejected NPC sync packet for event ${eventId} from a client without ownership`);
 			return;
@@ -270,10 +271,15 @@ class NpcSyncModule {
 			return;
 		}
 		const packetName = packetNames[slot] || "unknown";
-		const event = data.length >= 2 ? ` event=${data.readUInt16LE(0)}` : "";
+		const event = data.length >= 4 && slot === PacketSlot.eventWalk
+			? ` event=${data.readUInt32LE(0) & 0x3fff}`
+			: (data.length >= 2 ? ` event=${data.readUInt16LE(0)}` : "");
 		let position = "";
-		if (slot === PacketSlot.eventWalk && data.length === 6) {
-			position = ` position=${data.readUInt16LE(2)},${data.readUInt16LE(4)}`;
+		if (slot === PacketSlot.eventWalk && data.length === 4) {
+			const packed = data.readUInt32LE(0);
+			const x = (packed >> 14) & 0x1ff;
+			const y = (packed >> 23) & 0x1ff;
+			position = ` position=${x},${y}`;
 		}
 		let layerInfo = "";
 		if (slot === PacketSlot.eventZChange && data.length === 3) {
