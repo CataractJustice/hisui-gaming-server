@@ -13,6 +13,7 @@ const conf = require('../conf/conf');
 const authRoutes = require('./auth-routes');
 const createFriendsRouter = require('./friends-routes');
 const { validateSession } = require('./database');
+const { optionalAuth } = require('./auth-routes');
 const {
 	getCustomCharsets,
 } = require('./custom-charsets');
@@ -136,6 +137,54 @@ class MainServer {
 			res.set('Pragma', 'no-cache');
 			res.set('Expires', '0');
 			res.json(response);
+		});
+
+		// Frame buffer upload endpoint
+		app.post('/api/frame-buffer/upload', optionalAuth, express.raw({ type: 'application/octet-stream', limit: '10mb' }), (req, res) => {
+			// Get gameId from header (sent by frontend) or query param
+			const gameId = req.headers['x-game-id'] || req.query.game;
+			if (!gameId) {
+				return res.status(400).json({ error: 'Game ID required' });
+			}
+
+			const baseUploadDir = conf.frameBufferUploadDir || path.join(__dirname, '../../frame_buffer_uploads');
+			const uploadDir = path.join(baseUploadDir, gameId);
+			if (!fs.existsSync(uploadDir)) {
+				fs.mkdirSync(uploadDir, { recursive: true });
+			}
+
+			// Generate 14-character random string (A-Z, a-z, 0-9)
+			const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+			let randomName = '';
+			for (let i = 0; i < 14; i++) {
+				randomName += chars.charAt(Math.floor(Math.random() * chars.length));
+			}
+			const filename = `${randomName}.bin`;
+			const filepath = path.join(uploadDir, filename);
+
+			try {
+				fs.writeFileSync(filepath, req.body);
+				LogHelper.log(`Frame buffer uploaded: ${gameId}/${filename} (${req.body.length} bytes)`);
+				res.json({ success: true, filename, size: req.body.length, gameId });
+			} catch (error) {
+				LogHelper.warn(`Failed to save frame buffer: ${error.message}`);
+				res.status(500).json({ error: 'Failed to save frame buffer' });
+			}
+		});
+
+		// Serve frame capture files
+		app.get('/captures/:gameId/:filename', (req, res) => {
+			const gameId = req.params.gameId;
+			const filename = req.params.filename + '.bin'; // Add .bin extension
+
+			const baseUploadDir = conf.frameBufferUploadDir || path.join(__dirname, '../../frame_buffer_uploads');
+			const filepath = path.join(baseUploadDir, gameId, filename);
+
+			if (!fs.existsSync(filepath)) {
+				return res.status(404).json({ error: 'Capture not found' });
+			}
+
+			res.sendFile(filepath);
 		});
 
 		app.get('/api/players/list', (req, res) => {

@@ -1,7 +1,8 @@
 {
 	"server": 
 	{
-		"port": 4040
+		"port": 4040,
+		"frameBufferUploadDir": "../frame_buffer_uploads"
 	},
 
 	"rules": {
