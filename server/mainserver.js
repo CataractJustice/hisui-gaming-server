@@ -13,6 +13,7 @@ const conf = require('../conf/conf');
 const authRoutes = require('./auth-routes');
 const createFriendsRouter = require('./friends-routes');
 const { validateSession } = require('./database');
+const { saveCapture, getCaptures, deleteCapture } = require('./database');
 const { optionalAuth } = require('./auth-routes');
 const {
 	getCustomCharsets,
@@ -165,11 +166,85 @@ class MainServer {
 			try {
 				fs.writeFileSync(filepath, req.body);
 				LogHelper.log(`Frame buffer uploaded: ${gameId}/${filename} (${req.body.length} bytes)`);
-				res.json({ success: true, filename, size: req.body.length, gameId });
+
+				// Automatically save the capture reference to the uploading
+				// account (guest or registered). optionalAuth above populates
+				// req.auth whenever a valid session cookie/token is present.
+				let saved = false;
+				if (req.auth?.accountId) {
+					try {
+						saveCapture(req.auth.accountId, gameId, randomName);
+						saved = true;
+					} catch (saveError) {
+						LogHelper.warn(`Failed to save capture reference: ${saveError.message}`);
+					}
+				}
+
+				res.json({ success: true, filename, size: req.body.length, gameId, saved });
 			} catch (error) {
 				LogHelper.warn(`Failed to save frame buffer: ${error.message}`);
 				res.status(500).json({ error: 'Failed to save frame buffer' });
 			}
+		});
+
+		// List the captures saved for the current account within a game.
+		app.get('/api/captures', optionalAuth, (req, res) => {
+			const gameId = req.query.game;
+			if (!gameId) {
+				return res.status(400).json({ error: 'Game ID required' });
+			}
+			if (!req.auth?.accountId) {
+				// No session (e.g. anonymous) - nothing is saved yet.
+				res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+				return res.json({ game: gameId, captures: [] });
+			}
+
+			const captures = getCaptures(req.auth.accountId, gameId);
+			res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+			res.set('Pragma', 'no-cache');
+			res.set('Expires', '0');
+			res.json({ game: gameId, captures });
+		});
+
+		// Save an existing capture reference for the current account.
+		app.post('/api/captures/:captureId', optionalAuth, (req, res) => {
+			const gameId = req.query.game;
+			if (!gameId) {
+				return res.status(400).json({ error: 'Game ID required' });
+			}
+			if (!req.auth?.accountId) {
+				return res.status(401).json({ error: 'Authentication required' });
+			}
+
+			const captureId = req.params.captureId;
+			if (!/^[A-Za-z0-9]{14}$/.test(captureId)) {
+				return res.status(400).json({ error: 'Invalid capture ID' });
+			}
+
+			const baseUploadDir = conf.frameBufferUploadDir || path.join(__dirname, '../../frame_buffer_uploads');
+			const filepath = path.join(baseUploadDir, gameId, `${captureId}.bin`);
+			if (!fs.existsSync(filepath)) {
+				return res.status(404).json({ error: 'Capture not found' });
+			}
+
+			const capture = saveCapture(req.auth.accountId, gameId, captureId);
+			res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+			res.json({ success: true, capture });
+		});
+
+		// Remove a saved capture reference from the current account.
+		app.delete('/api/captures/:captureId', optionalAuth, (req, res) => {
+			const gameId = req.query.game;
+			if (!gameId) {
+				return res.status(400).json({ error: 'Game ID required' });
+			}
+			if (!req.auth?.accountId) {
+				return res.status(401).json({ error: 'Authentication required' });
+			}
+
+			const removed = deleteCapture(req.auth.accountId, req.params.captureId, gameId);
+			res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+			res.json({ success: removed });
 		});
 
 		// Serve frame capture files

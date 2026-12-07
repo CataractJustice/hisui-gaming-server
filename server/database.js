@@ -67,6 +67,18 @@ function initializeSchema() {
         CREATE UNIQUE INDEX IF NOT EXISTS idx_friendships_pair ON friendships(requester_id, addressee_id);
         CREATE INDEX IF NOT EXISTS idx_friendships_requester ON friendships(requester_id);
         CREATE INDEX IF NOT EXISTS idx_friendships_addressee ON friendships(addressee_id);
+
+        CREATE TABLE IF NOT EXISTS captures (
+            id INTEGER PRIMARY KEY,
+            account_id INTEGER NOT NULL,
+            game_id TEXT NOT NULL,
+            capture_id TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_captures_account_game_capture ON captures(account_id, game_id, capture_id);
+        CREATE INDEX IF NOT EXISTS idx_captures_account_game ON captures(account_id, game_id);
     `);
 }
 
@@ -531,6 +543,85 @@ function removeFriendship(accountId, otherId) {
     `).run(account, other, other, account);
 }
 
+/**
+ * Persist a capture (screenshot) reference for an account.
+ *
+ * Captures are keyed by account id, so they automatically follow a guest
+ * account when it is converted into a registered one (the account id is kept
+ * during registration). Duplicate saves are ignored.
+ *
+ * @param {string|number} accountId
+ * @param {string} gameId
+ * @param {string} captureId - 14-character capture identifier (no extension)
+ * @returns {{captureId: string, gameId: string, createdAt: number}}
+ */
+function saveCapture(accountId, gameId, captureId) {
+    const id = Number(accountId);
+    if (!Number.isSafeInteger(id) || !gameId || !captureId) {
+        throw new Error('Invalid capture arguments');
+    }
+
+    const timestamp = now();
+    db.prepare(`
+        INSERT OR IGNORE INTO captures (account_id, game_id, capture_id, created_at)
+        VALUES (?, ?, ?, ?)
+    `).run(id, String(gameId), String(captureId), timestamp);
+
+    return { captureId: String(captureId), gameId: String(gameId), createdAt: timestamp };
+}
+
+/**
+ * List the captures saved for an account within a specific game, newest first.
+ *
+ * @param {string|number} accountId
+ * @param {string} gameId
+ * @returns {Array<{captureId: string, gameId: string, createdAt: number}>}
+ */
+function getCaptures(accountId, gameId) {
+    const id = Number(accountId);
+    if (!Number.isSafeInteger(id) || !gameId) {
+        return [];
+    }
+
+    const rows = db.prepare(`
+        SELECT capture_id, game_id, created_at
+        FROM captures
+        WHERE account_id = ? AND game_id = ?
+        ORDER BY created_at DESC, id DESC
+    `).all(id, String(gameId));
+
+    return rows.map((row) => ({
+        captureId: row.capture_id,
+        gameId: row.game_id,
+        createdAt: Number(row.created_at)
+    }));
+}
+
+/**
+ * Remove a saved capture reference from an account.
+ *
+ * Only the account that saved the capture can remove it. The underlying
+ * binary file is kept so existing chat references keep rendering.
+ *
+ * @param {string|number} accountId
+ * @param {string} captureId - 14-character capture identifier (no extension)
+ * @param {string} gameId
+ * @returns {boolean} true when a capture was removed
+ */
+function deleteCapture(accountId, captureId, gameId) {
+    const id = Number(accountId);
+    if (!Number.isSafeInteger(id) || !captureId || !gameId) {
+        return false;
+    }
+
+    const result = db.prepare(`
+        DELETE FROM captures
+        WHERE account_id = ? AND capture_id = ? AND game_id = ?
+    `).run(id, String(captureId), String(gameId));
+
+    return result.changes > 0;
+}
+
 module.exports = {
     db,
     createGuestAccount,
@@ -557,6 +648,9 @@ module.exports = {
     createFriendRequest,
     respondFriendRequest,
     removeFriendship,
+    saveCapture,
+    getCaptures,
+    deleteCapture,
     now,
     GUEST_TTL_MS,
     SESSION_TTL_MS
