@@ -19,6 +19,7 @@ const {
 	getCustomCharsets,
 } = require('./custom-charsets');
 const selectGamePage = require('./game-page');
+const { createFrameCaptureRouter } = require('./frame-captures');
 
 class MainServer {
 	gameservers;
@@ -26,6 +27,7 @@ class MainServer {
 	#host;
 	mdata;
 	#frontendPath;
+	#frameBufferUploadDir;
 	#gameNames;
 	#app;
 	constructor (hostArgs) {
@@ -33,9 +35,10 @@ class MainServer {
 		this.gameservers = {};
 		this.mdata = new MData();
 		this.#frontendPath = this.#resolveFrontendPath(hostArgs);
+		this.#frameBufferUploadDir = path.resolve(hostArgs.frameBufferUploadDir || path.join(__dirname, '../../frame_buffer_uploads'));
 		this.#gameNames = new Set();
 		this.#refreshGameList();
-		this.#app = this.#buildExpressApp();
+		this.#app = this.#buildExpressApp(hostArgs);
 
 		if(hostArgs.https)
 		{
@@ -115,8 +118,13 @@ class MainServer {
 		return ids;
 	}
 
-	#buildExpressApp() {
+	#buildExpressApp(hostArgs) {
 		const app = express();
+		// Behind a reverse proxy, the limits on uploads need the address of the player and not of the
+		// proxy: set trustProxy to the number of proxies in front of the server (or true)
+		if (hostArgs.trustProxy) {
+			app.set('trust proxy', hostArgs.trustProxy);
+		}
 		app.use(cookieParser());
 		app.use(express.json());
 		app.use('/api', authRoutes);
@@ -140,61 +148,26 @@ class MainServer {
 			res.json(response);
 		});
 
-		// Frame buffer upload endpoint
-		app.post('/api/frame-buffer/upload', optionalAuth, express.raw({ type: 'application/octet-stream', limit: '10mb' }), (req, res) => {
-			// Get gameId from header (sent by frontend) or query param
-			const gameId = req.headers['x-game-id'] || req.query.game;
-			if (!gameId) {
-				return res.status(400).json({ error: 'Game ID required' });
-			}
+		// Frame captures (screenshots): upload and download, see frame-captures.js
+		app.use(createFrameCaptureRouter({
+			uploadDir: this.#frameBufferUploadDir,
+			isValidGame: (name) => this.#isValidGame(name),
+			authMiddleware: optionalAuth,
+			logger: LogHelper,
+			limits: {
+				uploadsPerMinute: hostArgs.frameBufferUploadsPerMinute,
+				bytesPerHour: hostArgs.frameBufferBytesPerHour,
+				maxTotalBytes: hostArgs.frameBufferMaxTotalBytes,
+			},
+		}));
 
-			const baseUploadDir = conf.frameBufferUploadDir || path.join(__dirname, '../../frame_buffer_uploads');
-			const uploadDir = path.join(baseUploadDir, gameId);
-			if (!fs.existsSync(uploadDir)) {
-				fs.mkdirSync(uploadDir, { recursive: true });
-			}
-
-			// Generate 14-character random string (A-Z, a-z, 0-9)
-			const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-			let randomName = '';
-			for (let i = 0; i < 14; i++) {
-				randomName += chars.charAt(Math.floor(Math.random() * chars.length));
-			}
-			const filename = `${randomName}.bin`;
-			const filepath = path.join(uploadDir, filename);
-
-			try {
-				fs.writeFileSync(filepath, req.body);
-				LogHelper.log(`Frame buffer uploaded: ${gameId}/${filename} (${req.body.length} bytes)`);
-
-				// Automatically save the capture reference to the uploading
-				// account (guest or registered). optionalAuth above populates
-				// req.auth whenever a valid session cookie/token is present.
-				let saved = false;
-				if (req.auth?.accountId) {
-					try {
-						saveCapture(req.auth.accountId, gameId, randomName);
-						saved = true;
-					} catch (saveError) {
-						LogHelper.warn(`Failed to save capture reference: ${saveError.message}`);
-					}
-				}
-
-				res.json({ success: true, filename, size: req.body.length, gameId, saved });
-			} catch (error) {
-				LogHelper.warn(`Failed to save frame buffer: ${error.message}`);
-				res.status(500).json({ error: 'Failed to save frame buffer' });
-			}
-		});
-
-		// List the captures saved for the current account within a game.
+		// Saved capture references for the current account within a game.
 		app.get('/api/captures', optionalAuth, (req, res) => {
 			const gameId = req.query.game;
-			if (!gameId) {
+			if (typeof gameId !== 'string' || !this.#isValidGame(gameId)) {
 				return res.status(400).json({ error: 'Game ID required' });
 			}
 			if (!req.auth?.accountId) {
-				// No session (e.g. anonymous) - nothing is saved yet.
 				res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
 				return res.json({ game: gameId, captures: [] });
 			}
@@ -206,10 +179,9 @@ class MainServer {
 			res.json({ game: gameId, captures });
 		});
 
-		// Save an existing capture reference for the current account.
 		app.post('/api/captures/:captureId', optionalAuth, (req, res) => {
 			const gameId = req.query.game;
-			if (!gameId) {
+			if (typeof gameId !== 'string' || !this.#isValidGame(gameId)) {
 				return res.status(400).json({ error: 'Game ID required' });
 			}
 			if (!req.auth?.accountId) {
@@ -221,9 +193,9 @@ class MainServer {
 				return res.status(400).json({ error: 'Invalid capture ID' });
 			}
 
-			const baseUploadDir = conf.frameBufferUploadDir || path.join(__dirname, '../../frame_buffer_uploads');
+			const baseUploadDir = this.#frameBufferUploadDir;
 			const filepath = path.join(baseUploadDir, gameId, `${captureId}.bin`);
-			if (!fs.existsSync(filepath)) {
+			if (path.relative(baseUploadDir, filepath).startsWith('..') || !fs.existsSync(filepath)) {
 				return res.status(404).json({ error: 'Capture not found' });
 			}
 
@@ -239,34 +211,23 @@ class MainServer {
 			res.json({ success: true, capture });
 		});
 
-		// Remove a saved capture reference from the current account.
 		app.delete('/api/captures/:captureId', optionalAuth, (req, res) => {
 			const gameId = req.query.game;
-			if (!gameId) {
+			if (typeof gameId !== 'string' || !this.#isValidGame(gameId)) {
 				return res.status(400).json({ error: 'Game ID required' });
 			}
 			if (!req.auth?.accountId) {
 				return res.status(401).json({ error: 'Authentication required' });
 			}
 
-			const removed = deleteCapture(req.auth.accountId, req.params.captureId, gameId);
-			res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
-			res.json({ success: removed });
-		});
-
-		// Serve frame capture files
-		app.get('/captures/:gameId/:filename', (req, res) => {
-			const gameId = req.params.gameId;
-			const filename = req.params.filename + '.bin'; // Add .bin extension
-
-			const baseUploadDir = conf.frameBufferUploadDir || path.join(__dirname, '../../frame_buffer_uploads');
-			const filepath = path.join(baseUploadDir, gameId, filename);
-
-			if (!fs.existsSync(filepath)) {
-				return res.status(404).json({ error: 'Capture not found' });
+			const captureId = req.params.captureId;
+			if (!/^[A-Za-z0-9]{14}$/.test(captureId)) {
+				return res.status(400).json({ error: 'Invalid capture ID' });
 			}
 
-			res.sendFile(filepath);
+			const removed = deleteCapture(req.auth.accountId, captureId, gameId);
+			res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+			res.json({ success: removed });
 		});
 
 		app.get('/api/players/list', (req, res) => {
