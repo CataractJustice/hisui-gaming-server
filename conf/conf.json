@@ -3,6 +3,7 @@
 	{
 		"port": 4040,
 		"frontendPath": "../EasyRPGPlayerMultiplayerModFrontend",
-		"frameBufferUploadDir": "../frame_buffer_uploads"
+		"frameBufferUploadDir": "../frame_buffer_uploads",
+		"emojisDir": "../EasyRPGPlayerMultiplayerModFrontend/emojis"
 	}
 }

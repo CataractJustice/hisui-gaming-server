@@ -15,6 +15,7 @@ const createFriendsRouter = require('./friends-routes');
 const { validateSession } = require('./database');
 const { saveCapture, getCaptures, deleteCapture } = require('./database');
 const { optionalAuth } = require('./auth-routes');
+const { loadEmojis } = require("./emojis-load.js");
 const {
 	getCustomCharsets,
 } = require('./custom-charsets');
@@ -30,12 +31,15 @@ class MainServer {
 	#frameBufferUploadDir;
 	#gameNames;
 	#app;
+	#emojisDir;
+	#emojisIndex;
 	constructor (hostArgs) {
 		this.#clients = {};
 		this.gameservers = {};
 		this.mdata = new MData();
 		this.#frontendPath = this.#resolveFrontendPath(hostArgs);
-		this.#frameBufferUploadDir = path.resolve(hostArgs.frameBufferUploadDir || path.join(__dirname, '../../frame_buffer_uploads'));
+		this.#frameBufferUploadDir = path.resolve(hostArgs.frameBufferUploadDir);
+		this.#emojisDir = path.resolve(hostArgs.emojisDir);
 		this.#gameNames = new Set();
 		this.#refreshGameList();
 		this.#app = this.#buildExpressApp(hostArgs);
@@ -52,6 +56,10 @@ class MainServer {
 			const httpServer = http.createServer(this.#app).listen(hostArgs.port);
 			this.#host = new WebSocket.Server({server: httpServer});
 		}
+
+		this.#emojisIndex = loadEmojis(this.#emojisDir);
+		console.log(this.#emojisIndex);
+
 		this.#host.on('connection', (client, request)=>this.onConnect(client, request));
 		LogHelper.log(`Running server at port ${hostArgs.port}`)
 		LogHelper.log(`Serving frontend from ${this.#frontendPath}`)
@@ -229,6 +237,13 @@ class MainServer {
 			const removed = deleteCapture(req.auth.accountId, captureId, gameId);
 			res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
 			res.json({ success: removed });
+		});
+
+		app.get('/api/emoji/index', (req, res) => {
+			res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+			res.set('Pragma', 'no-cache');
+			res.set('Expires', '0');
+			res.json(this.#emojisIndex);
 		});
 
 		app.get('/api/players/list', (req, res) => {
