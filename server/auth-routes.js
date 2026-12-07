@@ -17,7 +17,10 @@ const {
     getAccountData,
     addPlaytime,
     cleanupExpiredGuests,
-    getGuestAccountTtlDays
+    getGuestAccountTtlDays,
+    getSpriteFavorites,
+    addSpriteFavorite,
+    removeSpriteFavorite
 } = require('./database');
 
 const router = express.Router();
@@ -306,6 +309,37 @@ router.post('/account/playtime', requireAuth, (req, res) => {
 
     const data = addPlaytime(req.auth.accountId, gameId, seconds);
     res.json({ playtimeTotal: data.playtimeTotal, playtimeByGame: data.playtimeByGame });
+});
+
+router.get('/sprite-favorites', requireAuth, (req, res) => {
+    const { gameId } = req.query;
+    if (!gameId || typeof gameId !== 'string') {
+        return res.status(400).json({ error: 'gameId required' });
+    }
+    const favorites = getSpriteFavorites(req.auth.accountId, gameId);
+    res.json({ favorites });
+});
+
+router.post('/sprite-favorites', requireAuth, (req, res) => {
+    const { gameId, sheet, spriteIndex } = req.body || {};
+    if (!gameId || typeof gameId !== 'string' || !sheet || typeof sheet !== 'string') {
+        return res.status(400).json({ error: 'gameId and sheet required' });
+    }
+    try {
+        addSpriteFavorite(req.auth.accountId, gameId, sheet, spriteIndex);
+        res.json({ success: true });
+    } catch (error) {
+        res.status(400).json({ error: error.message });
+    }
+});
+
+router.delete('/sprite-favorites', requireAuth, (req, res) => {
+    const { gameId, sheet, spriteIndex } = req.body || {};
+    if (!gameId || typeof gameId !== 'string' || !sheet || typeof sheet !== 'string') {
+        return res.status(400).json({ error: 'gameId and sheet required' });
+    }
+    const removed = removeSpriteFavorite(req.auth.accountId, gameId, sheet, spriteIndex);
+    res.json({ success: removed });
 });
 
 router.get('/users/:id', (req, res) => {

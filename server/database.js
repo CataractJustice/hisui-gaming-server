@@ -19,7 +19,7 @@ db.pragma('foreign_keys = ON');
 function initializeSchema() {
     db.exec(`
         CREATE TABLE IF NOT EXISTS accounts (
-            id INTEGER PRIMARY KEY,
+            id TEXT PRIMARY KEY,
             account_type TEXT NOT NULL CHECK (account_type IN ('guest', 'registered')),
             username TEXT UNIQUE,
             password_hash TEXT,
@@ -35,7 +35,7 @@ function initializeSchema() {
 
         CREATE TABLE IF NOT EXISTS sessions (
             token TEXT PRIMARY KEY,
-            account_id INTEGER NOT NULL,
+            account_id TEXT NOT NULL,
             created_at INTEGER NOT NULL,
             expires_at INTEGER NOT NULL,
             FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
@@ -45,7 +45,7 @@ function initializeSchema() {
         CREATE INDEX IF NOT EXISTS idx_sessions_account_id ON sessions(account_id);
 
         CREATE TABLE IF NOT EXISTS account_data (
-            account_id INTEGER PRIMARY KEY,
+            account_id TEXT PRIMARY KEY,
             achievements TEXT DEFAULT '{}',
             items TEXT DEFAULT '{}',
             progress TEXT DEFAULT '{}',
@@ -55,8 +55,8 @@ function initializeSchema() {
 
         CREATE TABLE IF NOT EXISTS friendships (
             id INTEGER PRIMARY KEY,
-            requester_id INTEGER NOT NULL,
-            addressee_id INTEGER NOT NULL,
+            requester_id TEXT NOT NULL,
+            addressee_id TEXT NOT NULL,
             status TEXT NOT NULL CHECK (status IN ('pending', 'accepted')),
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,
@@ -70,7 +70,7 @@ function initializeSchema() {
 
         CREATE TABLE IF NOT EXISTS captures (
             id INTEGER PRIMARY KEY,
-            account_id INTEGER NOT NULL,
+            account_id TEXT NOT NULL,
             game_id TEXT NOT NULL,
             capture_id TEXT NOT NULL,
             created_at INTEGER NOT NULL,
@@ -79,6 +79,18 @@ function initializeSchema() {
 
         CREATE UNIQUE INDEX IF NOT EXISTS idx_captures_account_game_capture ON captures(account_id, game_id, capture_id);
         CREATE INDEX IF NOT EXISTS idx_captures_account_game ON captures(account_id, game_id);
+
+        CREATE TABLE IF NOT EXISTS sprite_favorites (
+            account_id TEXT NOT NULL,
+            game_id TEXT NOT NULL,
+            sheet TEXT NOT NULL,
+            sprite_index INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (account_id, game_id, sheet, sprite_index),
+            FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sprite_favorites_account_game ON sprite_favorites(account_id, game_id);
     `);
 }
 
@@ -100,21 +112,126 @@ function ensurePlaytimeColumns() {
     }
 }
 
+function migrateLegacyIntegerIds() {
+    const info = db.prepare('PRAGMA table_info(accounts)').all();
+    const idCol = info.find((column) => column.name === 'id');
+    if (!idCol || idCol.type !== 'INTEGER') return;
+
+    const hasGuestName = info.some((column) => column.name === 'guest_name');
+
+    db.pragma('foreign_keys = OFF');
+    const transaction = db.transaction(() => {
+        db.exec('ALTER TABLE accounts RENAME TO accounts_legacy');
+        db.exec(`
+            CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                account_type TEXT NOT NULL CHECK (account_type IN ('guest', 'registered')),
+                username TEXT UNIQUE,
+                password_hash TEXT,
+                guest_uuid TEXT UNIQUE,
+                ${hasGuestName ? 'guest_name TEXT,' : ''}
+                created_at INTEGER NOT NULL,
+                last_activity_at INTEGER NOT NULL,
+                expires_at INTEGER
+            );
+        `);
+        db.exec(`
+            INSERT INTO accounts (id, account_type, username, password_hash, guest_uuid, ${hasGuestName ? 'guest_name,' : ''} created_at, last_activity_at, expires_at)
+            SELECT CAST(id AS TEXT), account_type, username, password_hash, guest_uuid, ${hasGuestName ? 'guest_name,' : ''} created_at, last_activity_at, expires_at FROM accounts_legacy;
+        `);
+
+        db.exec('ALTER TABLE sessions RENAME TO sessions_legacy');
+        db.exec(`
+            CREATE TABLE sessions (
+                token TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+            );
+        `);
+        db.exec(`
+            INSERT INTO sessions (token, account_id, created_at, expires_at)
+            SELECT token, CAST(account_id AS TEXT), created_at, expires_at FROM sessions_legacy;
+        `);
+
+        db.exec('ALTER TABLE account_data RENAME TO account_data_legacy');
+        db.exec(`
+            CREATE TABLE account_data (
+                account_id TEXT PRIMARY KEY,
+                achievements TEXT DEFAULT '{}',
+                items TEXT DEFAULT '{}',
+                progress TEXT DEFAULT '{}',
+                custom_data TEXT DEFAULT '{}',
+                FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+            );
+        `);
+        db.exec(`
+            INSERT INTO account_data (account_id, achievements, items, progress, custom_data)
+            SELECT CAST(account_id AS TEXT), achievements, items, progress, custom_data FROM account_data_legacy;
+        `);
+
+        db.exec('ALTER TABLE friendships RENAME TO friendships_legacy');
+        db.exec(`
+            CREATE TABLE friendships (
+                id INTEGER PRIMARY KEY,
+                requester_id TEXT NOT NULL,
+                addressee_id TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('pending', 'accepted')),
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                FOREIGN KEY (requester_id) REFERENCES accounts(id) ON DELETE CASCADE,
+                FOREIGN KEY (addressee_id) REFERENCES accounts(id) ON DELETE CASCADE
+            );
+        `);
+        db.exec(`
+            INSERT INTO friendships (requester_id, addressee_id, status, created_at, updated_at)
+            SELECT CAST(requester_id AS TEXT), CAST(addressee_id AS TEXT), status, created_at, updated_at FROM friendships_legacy;
+        `);
+
+        db.exec('ALTER TABLE captures RENAME TO captures_legacy');
+        db.exec(`
+            CREATE TABLE captures (
+                id INTEGER PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                game_id TEXT NOT NULL,
+                capture_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+            );
+        `);
+        db.exec(`
+            INSERT INTO captures (account_id, game_id, capture_id, created_at)
+            SELECT CAST(account_id AS TEXT), game_id, capture_id, created_at FROM captures_legacy;
+        `);
+
+        db.exec('DROP TABLE accounts_legacy');
+        db.exec('DROP TABLE sessions_legacy');
+        db.exec('DROP TABLE account_data_legacy');
+        db.exec('DROP TABLE friendships_legacy');
+        db.exec('DROP TABLE captures_legacy');
+    });
+    transaction();
+    db.pragma('foreign_keys = ON');
+}
+
 initializeSchema();
 ensureGuestNameColumn();
 ensurePlaytimeColumns();
+migrateLegacyIntegerIds();
 
 function generateAccountId() {
     const buffer = crypto.randomBytes(8);
-    // Account IDs pass through JavaScript Number values elsewhere in this module.
-    let id = buffer.readBigUInt64LE(0) & BigInt(Number.MAX_SAFE_INTEGER);
+    // Full unsigned 64-bit range. Stored as TEXT so no precision is lost and
+    // values above 2^63-1 (which SQLite INTEGER cannot hold) are supported.
+    let id = buffer.readBigUInt64LE(0);
     if (id === 0n) id = 1n;
     return id;
 }
 
 function accountIdExists(id) {
     const stmt = db.prepare('SELECT 1 FROM accounts WHERE id = ?');
-    return !!stmt.get(Number(id));
+    return !!stmt.get(id.toString());
 }
 
 function generateUniqueAccountId() {
@@ -173,10 +290,10 @@ function createGuestAccount() {
         INSERT INTO accounts (id, account_type, guest_uuid, created_at, last_activity_at, expires_at)
         VALUES (?, 'guest', ?, ?, ?, NULL)
     `);
-    stmt.run(Number(accountId), guestUuid, timestamp, timestamp);
+    stmt.run(accountId.toString(), guestUuid, timestamp, timestamp);
 
     const dataStmt = db.prepare('INSERT INTO account_data (account_id) VALUES (?)');
-    dataStmt.run(Number(accountId));
+    dataStmt.run(accountId.toString());
 
     return {
         accountId: accountId.toString(),
@@ -227,7 +344,7 @@ function createSession(accountId) {
     const expiresAt = timestamp + SESSION_TTL_MS;
 
     const stmt = db.prepare('INSERT INTO sessions (token, account_id, created_at, expires_at) VALUES (?, ?, ?, ?)');
-    stmt.run(token, Number(accountId), timestamp, expiresAt);
+    stmt.run(token, accountId.toString(), timestamp, expiresAt);
 
     return { token, expiresAt };
 }
@@ -257,16 +374,16 @@ function deleteSession(token) {
 
 function deleteSessionsForAccount(accountId) {
     const stmt = db.prepare('DELETE FROM sessions WHERE account_id = ?');
-    stmt.run(Number(accountId));
+    stmt.run(accountId.toString());
 }
 
 function getAccountById(accountId) {
     const stmt = db.prepare('SELECT * FROM accounts WHERE id = ?');
-    return stmt.get(Number(accountId));
+    return stmt.get(accountId.toString());
 }
 
 function getUsernameById(accountId) {
-    const id = String(accountId);
+    const id = accountId.toString();
     if (!/^\d+$/.test(id)) {
         return null;
     }
@@ -277,25 +394,8 @@ function getUsernameById(accountId) {
         LEFT JOIN account_data d ON d.account_id = a.id
         WHERE a.id = ?
     `;
-    const numericId = Number(id);
-    let account = Number.isSafeInteger(numericId)
-        ? db.prepare(query).get(numericId)
-        : null;
+    const account = db.prepare(query).get(id);
 
-    if (!account) {
-        account = db.prepare(`
-            SELECT a.id, a.username, a.guest_name, a.account_type, d.playtime_total
-            FROM accounts a
-            LEFT JOIN account_data d ON d.account_id = a.id
-            WHERE CAST(a.id AS TEXT) = ?
-        `).get(id);
-    }
-
-    // Older account IDs were converted from BigInt to Number during creation.
-    // Keep their rounded wire IDs resolvable while new IDs remain exact.
-    if (!account && Number.isFinite(numericId)) {
-        account = db.prepare(query).get(numericId);
-    }
     if (!account) return null;
     return {
         id: account.id.toString(),
@@ -329,9 +429,9 @@ function registerGuestAccount(guestUuid, username, password) {
         const timestamp = now();
 
         db.prepare('UPDATE accounts SET account_type = ?, username = ?, password_hash = ?, guest_uuid = NULL, guest_name = NULL, last_activity_at = ?, expires_at = NULL WHERE id = ?')
-            .run('registered', username, passwordHash, timestamp, Number(account.id));
+            .run('registered', username, passwordHash, timestamp, account.id);
 
-        db.prepare('DELETE FROM sessions WHERE account_id = ?').run(Number(account.id));
+        db.prepare('DELETE FROM sessions WHERE account_id = ?').run(account.id);
 
         return { accountId: account.id.toString(), username };
     });
@@ -353,9 +453,9 @@ function createRegisteredAccount(username, password) {
         db.prepare(`
             INSERT INTO accounts (id, account_type, username, password_hash, created_at, last_activity_at)
             VALUES (?, 'registered', ?, ?, ?, ?)
-        `).run(Number(accountId), username, passwordHash, timestamp, timestamp);
+        `).run(accountId.toString(), username, passwordHash, timestamp, timestamp);
 
-        db.prepare('INSERT INTO account_data (account_id) VALUES (?)').run(Number(accountId));
+        db.prepare('INSERT INTO account_data (account_id) VALUES (?)').run(accountId.toString());
     });
 
     transaction();
@@ -368,18 +468,19 @@ function loginAccount(username, password) {
     if (!verifyPassword(password, account.password_hash)) return null;
 
     const timestamp = now();
-    db.prepare('UPDATE accounts SET last_activity_at = ? WHERE id = ?').run(timestamp, Number(account.id));
+    db.prepare('UPDATE accounts SET last_activity_at = ? WHERE id = ?').run(timestamp, account.id);
 
     return { accountId: account.id.toString(), username: account.username };
 }
 
 function getAccountData(accountId) {
     const stmt = db.prepare('SELECT * FROM account_data WHERE account_id = ?');
-    let data = stmt.get(Number(accountId));
+    const key = accountId.toString();
+    let data = stmt.get(key);
     if (!data) {
         const insertStmt = db.prepare('INSERT INTO account_data (account_id) VALUES (?)');
-        insertStmt.run(Number(accountId));
-        data = stmt.get(Number(accountId));
+        insertStmt.run(key);
+        data = stmt.get(key);
     }
     return {
         achievements: JSON.parse(data.achievements || '{}'),
@@ -392,16 +493,19 @@ function getAccountData(accountId) {
 }
 
 function addPlaytime(accountId, gameId, seconds) {
-    const numericId = Number(accountId);
+    const id = accountId.toString();
+    if (!/^\d+$/.test(id)) {
+        return getAccountData(id);
+    }
     const delta = Math.floor(Number(seconds));
-    if (!Number.isFinite(numericId) || !Number.isFinite(delta) || delta <= 0 || !gameId) {
-        return getAccountData(numericId);
+    if (!Number.isFinite(delta) || delta <= 0 || !gameId) {
+        return getAccountData(id);
     }
 
     const transaction = db.transaction(() => {
-        db.prepare('INSERT OR IGNORE INTO account_data (account_id) VALUES (?)').run(numericId);
+        db.prepare('INSERT OR IGNORE INTO account_data (account_id) VALUES (?)').run(id);
 
-        const row = db.prepare('SELECT playtime_total, playtime_by_game FROM account_data WHERE account_id = ?').get(numericId);
+        const row = db.prepare('SELECT playtime_total, playtime_by_game FROM account_data WHERE account_id = ?').get(id);
         let byGame = {};
         try {
             byGame = JSON.parse(row.playtime_by_game || '{}');
@@ -411,11 +515,11 @@ function addPlaytime(accountId, gameId, seconds) {
         byGame[gameId] = (Number(byGame[gameId]) || 0) + delta;
 
         db.prepare('UPDATE account_data SET playtime_total = ?, playtime_by_game = ? WHERE account_id = ?')
-            .run((Number(row.playtime_total) || 0) + delta, JSON.stringify(byGame), numericId);
+            .run((Number(row.playtime_total) || 0) + delta, JSON.stringify(byGame), id);
     });
 
     transaction();
-    return getAccountData(numericId);
+    return getAccountData(id);
 }
 
 function setAccountData(accountId, key, value) {
@@ -423,7 +527,7 @@ function setAccountData(accountId, key, value) {
     if (!allowedKeys.includes(key)) throw new Error('Invalid data key');
     const dbKey = key === 'customData' ? 'custom_data' : key;
     const stmt = db.prepare(`UPDATE account_data SET ${dbKey} = ? WHERE account_id = ?`);
-    stmt.run(JSON.stringify(value), Number(accountId));
+    stmt.run(JSON.stringify(value), accountId.toString());
 }
 
 function cleanupExpiredGuests() {
@@ -447,8 +551,8 @@ function getGuestAccountTtlDays() {
 }
 
 function getFriendships(accountId) {
-    const id = Number(accountId);
-    if (!Number.isFinite(id)) {
+    const id = accountId.toString();
+    if (!/^\d+$/.test(id)) {
         return { accepted: [], outgoing: [], incoming: [] };
     }
 
@@ -462,8 +566,8 @@ function getFriendships(accountId) {
     const outgoing = [];
     const incoming = [];
     for (const row of rows) {
-        const requester = Number(row.requester_id);
-        const addressee = Number(row.addressee_id);
+        const requester = row.requester_id;
+        const addressee = row.addressee_id;
         if (row.status === 'accepted') {
             accepted.push(requester === id ? addressee : requester);
         } else if (requester === id) {
@@ -476,9 +580,9 @@ function getFriendships(accountId) {
 }
 
 function createFriendRequest(requesterId, addresseeId) {
-    const requester = Number(requesterId);
-    const addressee = Number(addresseeId);
-    if (!Number.isFinite(requester) || !Number.isFinite(addressee)) {
+    const requester = requesterId.toString();
+    const addressee = addresseeId.toString();
+    if (!/^\d+$/.test(requester) || !/^\d+$/.test(addressee)) {
         throw new Error('Invalid account id');
     }
     if (requester === addressee) {
@@ -506,9 +610,9 @@ function createFriendRequest(requesterId, addresseeId) {
 }
 
 function respondFriendRequest(accountId, requesterId, accept) {
-    const account = Number(accountId);
-    const requester = Number(requesterId);
-    if (!Number.isFinite(account) || !Number.isFinite(requester)) {
+    const account = accountId.toString();
+    const requester = requesterId.toString();
+    if (!/^\d+$/.test(account) || !/^\d+$/.test(requester)) {
         throw new Error('Invalid account id');
     }
 
@@ -530,9 +634,9 @@ function respondFriendRequest(accountId, requesterId, accept) {
 }
 
 function removeFriendship(accountId, otherId) {
-    const account = Number(accountId);
-    const other = Number(otherId);
-    if (!Number.isFinite(account) || !Number.isFinite(other)) {
+    const account = accountId.toString();
+    const other = otherId.toString();
+    if (!/^\d+$/.test(account) || !/^\d+$/.test(other)) {
         throw new Error('Invalid account id');
     }
 
@@ -556,9 +660,17 @@ function removeFriendship(accountId, otherId) {
  * @returns {{captureId: string, gameId: string, createdAt: number}}
  */
 function saveCapture(accountId, gameId, captureId) {
-    const id = Number(accountId);
-    if (!Number.isSafeInteger(id) || !gameId || !captureId) {
-        throw new Error('Invalid capture arguments');
+    const id = accountId.toString();
+    if (!/^\d+$/.test(id)) {
+        throw new Error('Invalid user id arguments');
+    }
+    if(!gameId) 
+    {
+        throw new Error('Invalid game id');    
+    }
+    if(!captureId) 
+    {
+        throw new Error('Invalid capture id');    
     }
 
     const timestamp = now();
@@ -573,13 +685,13 @@ function saveCapture(accountId, gameId, captureId) {
 /**
  * List the captures saved for an account within a specific game, newest first.
  *
- * @param {string|number} accountId
+ * @param {string|number|bigint} accountId
  * @param {string} gameId
  * @returns {Array<{captureId: string, gameId: string, createdAt: number}>}
  */
 function getCaptures(accountId, gameId) {
-    const id = Number(accountId);
-    if (!Number.isSafeInteger(id) || !gameId) {
+    const id = accountId.toString();
+    if (!/^\d+$/.test(id) || !gameId) {
         return [];
     }
 
@@ -603,14 +715,14 @@ function getCaptures(accountId, gameId) {
  * Only the account that saved the capture can remove it. The underlying
  * binary file is kept so existing chat references keep rendering.
  *
- * @param {string|number} accountId
+ * @param {string|number|bigint} accountId
  * @param {string} captureId - 14-character capture identifier (no extension)
  * @param {string} gameId
  * @returns {boolean} true when a capture was removed
  */
 function deleteCapture(accountId, captureId, gameId) {
-    const id = Number(accountId);
-    if (!Number.isSafeInteger(id) || !captureId || !gameId) {
+    const id = accountId.toString();
+    if (!/^\d+$/.test(id) || !captureId || !gameId) {
         return false;
     }
 
@@ -618,6 +730,82 @@ function deleteCapture(accountId, captureId, gameId) {
         DELETE FROM captures
         WHERE account_id = ? AND capture_id = ? AND game_id = ?
     `).run(id, String(captureId), String(gameId));
+
+    return result.changes > 0;
+}
+
+/**
+ * List the favorite sprites saved for an account within a specific game.
+ *
+ * @param {string|number|bigint} accountId
+ * @param {string} gameId
+ * @returns {Array<{sheet: string, spriteIndex: number}>}
+ */
+function getSpriteFavorites(accountId, gameId) {
+    const id = accountId.toString();
+    if (!/^\d+$/.test(id) || !gameId) {
+        return [];
+    }
+
+    const rows = db.prepare(`
+        SELECT sheet, sprite_index
+        FROM sprite_favorites
+        WHERE account_id = ? AND game_id = ?
+        ORDER BY created_at DESC
+    `).all(id, String(gameId));
+
+    return rows.map((row) => ({
+        sheet: row.sheet,
+        spriteIndex: row.sprite_index
+    }));
+}
+
+/**
+ * Save a favorite sprite for an account within a specific game.
+ *
+ * Duplicate saves are ignored. Sprite index must be 0-7.
+ *
+ * @param {string|number|bigint} accountId
+ * @param {string} gameId
+ * @param {string} sheet - Sprite sheet name (no extension)
+ * @param {number} spriteIndex - Character index (0-7)
+ */
+function addSpriteFavorite(accountId, gameId, sheet, spriteIndex) {
+    const id = accountId.toString();
+    if (!/^\d+$/.test(id) || !gameId || !sheet) {
+        throw new Error('Invalid favorite arguments');
+    }
+    const index = Number(spriteIndex);
+    if (!Number.isInteger(index) || index < 0 || index > 7) {
+        throw new Error('Invalid sprite index');
+    }
+
+    db.prepare(`
+        INSERT OR IGNORE INTO sprite_favorites (account_id, game_id, sheet, sprite_index, created_at)
+        VALUES (?, ?, ?, ?, ?)
+    `).run(id, String(gameId), String(sheet), index, now());
+}
+
+/**
+ * Remove a saved favorite sprite from an account.
+ *
+ * @param {string|number|bigint} accountId
+ * @param {string} gameId
+ * @param {string} sheet - Sprite sheet name (no extension)
+ * @param {number} spriteIndex - Character index (0-7)
+ * @returns {boolean} true when a favorite was removed
+ */
+function removeSpriteFavorite(accountId, gameId, sheet, spriteIndex) {
+    const id = accountId.toString();
+    if (!/^\d+$/.test(id) || !gameId || !sheet) {
+        return false;
+    }
+    const index = Number(spriteIndex);
+
+    const result = db.prepare(`
+        DELETE FROM sprite_favorites
+        WHERE account_id = ? AND game_id = ? AND sheet = ? AND sprite_index = ?
+    `).run(id, String(gameId), String(sheet), index);
 
     return result.changes > 0;
 }
@@ -651,6 +839,9 @@ module.exports = {
     saveCapture,
     getCaptures,
     deleteCapture,
+    getSpriteFavorites,
+    addSpriteFavorite,
+    removeSpriteFavorite,
     now,
     GUEST_TTL_MS,
     SESSION_TTL_MS

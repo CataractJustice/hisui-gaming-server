@@ -227,7 +227,14 @@ class MainServer {
 				return res.status(404).json({ error: 'Capture not found' });
 			}
 
-			const capture = saveCapture(req.auth.accountId, gameId, captureId);
+			let capture;
+			try {
+				capture = saveCapture(req.auth.accountId, gameId, captureId);
+			} catch (saveError) {
+				LogHelper.warn(`Failed to save capture reference: ${saveError.message}`);
+				res.status(500).json({ error: 'Failed to save capture reference', message: saveError.message });
+				return;
+			}
 			res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
 			res.json({ success: true, capture });
 		});
