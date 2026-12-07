@@ -154,6 +154,7 @@ class MainServer {
 			isValidGame: (name) => this.#isValidGame(name),
 			authMiddleware: optionalAuth,
 			logger: LogHelper,
+			saveCapture: (accountId, gameId, captureId) => saveCapture(accountId, gameId, captureId),
 			limits: {
 				uploadsPerMinute: hostArgs.frameBufferUploadsPerMinute,
 				bytesPerHour: hostArgs.frameBufferBytesPerHour,

@@ -153,9 +153,10 @@ function isInside(directory, filePath) {
  * @param {Function} [options.authMiddleware] sets req.auth when the request is signed in
  * @param {{log: Function, warn: Function}} [options.logger]
  * @param {object} [options.limits] see DEFAULT_LIMITS
+ * @param {Function} [options.saveCapture] saves a capture reference for the signed-in account
  * @param {() => number} [options.now] clock, for tests
  */
-function createFrameCaptureRouter({ uploadDir, isValidGame, authMiddleware, logger, limits = {}, now = Date.now }) {
+function createFrameCaptureRouter({ uploadDir, isValidGame, authMiddleware, logger, limits = {}, saveCapture, now = Date.now }) {
 	const settings = { ...DEFAULT_LIMITS };
 	for (const key of Object.keys(DEFAULT_LIMITS)) {
 		if (Number.isFinite(limits[key]) && limits[key] > 0) settings[key] = limits[key];
@@ -236,6 +237,13 @@ function createFrameCaptureRouter({ uploadDir, isValidGame, authMiddleware, logg
 				}
 				limiter.addBytes(req.ip, body.length);
 				log.log(`Frame buffer uploaded: ${gameId}/${captureId}.bin (${body.length} bytes)`);
+				if (typeof saveCapture === 'function' && req.auth?.accountId) {
+					try {
+						saveCapture(req.auth.accountId, gameId, captureId);
+					} catch (saveError) {
+						log.warn(`Failed to save capture reference: ${saveError.message}`);
+					}
+				}
 				return res.json({ success: true, filename: `${captureId}.bin`, size: body.length, gameId });
 			}
 			throw new Error('no free capture id');
