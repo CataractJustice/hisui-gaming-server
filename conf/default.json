@@ -1,7 +1,12 @@
 {
 	"server": 
 	{
-		"port": 4040
+		"port": 4040,
+		"frameBufferUploadDir": "../frame_buffer_uploads",
+		"frameBufferUploadsPerMinute": 30,
+		"frameBufferBytesPerHour": 104857600,
+		"frameBufferMaxTotalBytes": 2147483648,
+		"trustProxy": false
 	},
 
 	"rules": {
@@ -24,6 +29,9 @@
 				"game": true,
 				"server": false
 			}
+		},
+		"npcSync": {
+			"enabled": true
 		}
 	},	
 	"echo": true

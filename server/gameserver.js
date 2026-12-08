@@ -27,9 +27,6 @@ class GameServer {
 		delete this.clients[client.connectionId];
 		if(client.map) {
 			client.map.disconnectClient(client);
-			if(client.map.clientsCount == 0) {
-			    delete this.mapservers[client.map.id];
-			}
 		}
 		this.clientsCount--;
 	}
@@ -44,6 +41,40 @@ class GameServer {
 		if(!this.mapservers[id])
 			this.mapservers[id] = new MapServer(id, this); 
 		return this.mapservers[id];
+	}
+
+	getPlayerList() {
+		const players = [];
+		for(let id in this.clients) {
+			const client = this.clients[id];
+			players.push({
+				id: client.accountId ? String(client.accountId) : `conn-${client.connectionId}`,
+				name: client.username || null,
+				accountType: client.accountType || 'anonymous'
+			});
+		}
+		return players;
+	}
+
+	getMapPlayerList(mapId) {
+		const map = this.mapservers[mapId];
+		if(!map) return [];
+		const players = [];
+		for(let id in map.clients) {
+			const client = map.clients[id];
+			players.push({
+				id: client.accountId ? String(client.accountId) : `conn-${client.connectionId}`,
+				name: client.username || null,
+				accountType: client.accountType || 'anonymous'
+			});
+		}
+		return players;
+	}
+
+	removeEmptyMap(mapServer) {
+		if (mapServer.clientCount === 0 && this.mapservers[mapServer.id] === mapServer) {
+			delete this.mapservers[mapServer.id];
+		}
 	}
 }
 

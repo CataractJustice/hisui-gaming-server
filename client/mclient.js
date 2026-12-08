@@ -1,9 +1,14 @@
+const WebSocket = require('ws');
 const MData = require('../multplayerdata/mdata');
 const BufferBuilder = require('../bufferbuilder');
 const config = require('../conf/conf');
-const LogHelper = require('../loghelper')
+const LogHelper = require('../loghelper');
+const { validateSession } = require('../server/database');
 
-let lastConnectionId = 0;
+const MAX_DATA_BATCH_BYTES = 1024 * 1024;
+const MAX_DATA_PAYLOAD_LENGTH = 0xffff;
+
+let lastConnectionId = 1;
 
 const PacketType = {
 	connect: 0,
@@ -16,21 +21,48 @@ const PacketType = {
 class MClient {
 	#wsConnection;
 	#connectionId;
-	#uid;
+	#accountId;
+	#accountType;
+	#username;
+	#guestUuid;
 	#game;
 	#map;
 	#server;
+	#pendingMData = [];
+	#mdataFlushScheduled = false;
 	mdata;
 
 	constructor(wsConnection, request, server) {
 		this.#wsConnection = wsConnection;
 		this.#server = server;
 		this.#connectionId = lastConnectionId++;
-		/*TO-DO: figure user id from request*/
-		this.#uid = 1;
-    	const url = new URL(request.url, "http://localhost");
-   		const gameServerName = url.searchParams.get("game");
-		LogHelper.log(`New client, game="${gameServerName}"`);
+		
+		const url = new URL(request.url, "http://localhost");
+		const gameServerName = url.searchParams.get("game");
+		
+		const cookieHeader = request.headers.cookie || '';
+		const tokenMatch = cookieHeader.match(/auth_token=([^;]+)/);
+		const token = tokenMatch ? tokenMatch[1] : null;
+		
+		let session = null;
+		if (token) {
+			session = validateSession(token);
+		}
+		
+		if (session) {
+			this.#accountId = session.accountId;
+			this.#accountType = session.accountType;
+			this.#username = session.username;
+			this.#guestUuid = session.guestUuid;
+			LogHelper.log(`Authenticated client connected: accountId=${this.#accountId}, type=${this.#accountType}, game="${gameServerName}"`);
+		} else {
+			this.#accountId = null;
+			this.#accountType = 'anonymous';
+			this.#username = `Guest${this.#connectionId}`;
+			this.#guestUuid = null;
+			LogHelper.log(`Anonymous client connected: connectionId=${this.#connectionId}, game="${gameServerName}"`);
+		}
+		
 		this.#game = server.getGameServer(gameServerName);
 		this.#game.connectClient(this);
 		this.mdata = new MData();
@@ -51,41 +83,147 @@ class MClient {
 
 	get connectionId() { return this.#connectionId; }
 
-	get uid() { return this.#uid; }
+	get accountId() { return this.#accountId; }
+
+	get accountType() { return this.#accountType; }
+
+	get username() { return this.#username; }
+
+	get guestUuid() { return this.#guestUuid; }
 
 	get ws() { return this.#wsConnection; }
 
+	// Room the receiver is in, written at the end of connect/inmap/disconnect
+	// packets and data packets. The packets can reach a client after it already
+	// moved to another room: the client compares this with its current room and
+	// ignores the ones meant for the room it left.
+	get #mapId() {
+		return this.#map ? this.#map.id : 0;
+	}
+
 	sendConnectPacket(client) {
+		this.#flushMDataPackets();
 		let buffer = new BufferBuilder();
 		buffer.addUint8Array([PacketType.connect]);
-		buffer.addUint32Array([client.connectionId]);
+		const accountId = client.accountId ? BigInt(client.accountId) : BigInt(0);
+		buffer.addUint64Array([accountId]);
+		buffer.addUint32Array([this.#mapId]);
 		this.ws.send(buffer.get());
-		LogHelper.log(`Outgoing connect: client ${this.connectionId}, data: ${buffer.get().toString("hex")}`)
+		LogHelper.log(`Outgoing connect: client ${this.connectionId}, accountId=${accountId}, data: ${buffer.get().toString("hex")}`)
 	}
 
 	sendInMapPacket(client) {
+		this.#flushMDataPackets();
 		let buffer = new BufferBuilder();
 		buffer.addUint8Array([PacketType.inmap]);
-		buffer.addUint32Array([client.connectionId]);
+		const accountId = client.accountId ? BigInt(client.accountId) : BigInt(0);
+		buffer.addUint64Array([accountId]);
+		buffer.addUint32Array([this.#mapId]);
 		this.ws.send(buffer.get());
-		LogHelper.log(`Outgoing in map: client ${this.connectionId}, data: ${buffer.get().toString("hex")}`)
+		LogHelper.log(`Outgoing in map: client ${this.connectionId}, accountId=${accountId}, data: ${buffer.get().toString("hex")}`)
 	}
 
-	sendMDataPacket(mdataSlot) {
-		if((mdataSlot.owner.connectionId == this.#connectionId) && !config.echo) return;
-		let buffer = new BufferBuilder();
-		buffer.addUint8Array([PacketType.mdata, mdataSlot.scope]);
-		buffer.addUint32Array([mdataSlot.owner.connectionId, this.#map.id]);
-		buffer.addUint16Array([mdataSlot.slot]);
-		buffer.addBuffer(mdataSlot.blob);
-		this.ws.send(buffer.get());
+	sendMDataPacket(mdataSlot, forceEcho = false) {
+		if((mdataSlot.owner.connectionId == this.#connectionId) && !config.echo && !forceEcho) return;
+		if (!Buffer.isBuffer(mdataSlot.blob)) {
+			LogHelper.warn(`Rejected outgoing data slot ${mdataSlot.slot} with a non-buffer payload`);
+			return;
+		}
+		if (mdataSlot.blob.length > config.rules.mdata.maxSlotDataSize) {
+			LogHelper.warn(`Rejected outgoing data slot ${mdataSlot.slot}: payload exceeds ${config.rules.mdata.maxSlotDataSize} bytes`);
+			return;
+		}
+		if (mdataSlot.blob.length > MAX_DATA_PAYLOAD_LENGTH) {
+			LogHelper.warn(`Rejected outgoing data slot ${mdataSlot.slot}: payload exceeds the 16-bit wire limit`);
+			return;
+		}
+		this.#pendingMData.push({
+			scope: mdataSlot.scope,
+			ownerAccountId: mdataSlot.owner.accountId ? BigInt(mdataSlot.owner.accountId) : BigInt(0),
+			mapId: this.#mapId,
+			slot: mdataSlot.slot,
+			blob: mdataSlot.blob
+		});
+		this.#scheduleMDataFlush();
+	}
+
+	#scheduleMDataFlush() {
+		if (this.#mdataFlushScheduled) return;
+		this.#mdataFlushScheduled = true;
+		setImmediate(() => {
+			this.#mdataFlushScheduled = false;
+			this.#flushMDataPackets();
+		});
+	}
+
+	#flushMDataPackets() {
+		if (this.#pendingMData.length === 0) return;
+		if (this.#wsConnection.readyState !== WebSocket.OPEN) {
+			LogHelper.warn(`Discarding ${this.#pendingMData.length} queued data packets for a closed WebSocket`);
+			this.#pendingMData = [];
+			return;
+		}
+
+		const pending = this.#pendingMData;
+		this.#pendingMData = [];
+		let packetIndex = 0;
+		while (packetIndex < pending.length) {
+			const first = pending[packetIndex];
+			const headerSize = 16;
+			let groupEnd = packetIndex;
+			let batchSize = headerSize;
+			while (
+				groupEnd < pending.length &&
+				groupEnd - packetIndex < 0xffff
+			) {
+				const record = pending[groupEnd];
+				if (
+					record.scope !== first.scope ||
+					record.ownerAccountId !== first.ownerAccountId ||
+					record.mapId !== first.mapId
+				) {
+					break;
+				}
+				const recordSize = 4 + record.blob.length;
+				if (batchSize + recordSize > MAX_DATA_BATCH_BYTES) break;
+				batchSize += recordSize;
+				groupEnd++;
+			}
+
+			if (groupEnd === packetIndex) {
+				LogHelper.warn("Unable to encode outgoing data batch within the message size limit");
+				packetIndex++;
+				continue;
+			}
+
+			const count = groupEnd - packetIndex;
+			const buffer = Buffer.alloc(batchSize);
+			buffer.writeUInt8(PacketType.mdata, 0);
+			buffer.writeUInt8(first.scope, 1);
+			buffer.writeBigUInt64LE(first.ownerAccountId, 2);
+			buffer.writeUInt32LE(first.mapId, 10);
+			buffer.writeUInt16LE(count, 14);
+
+			let offset = headerSize;
+			for (let i = packetIndex; i < groupEnd; i++) {
+				const record = pending[i];
+				buffer.writeUInt16LE(record.slot, offset);
+				buffer.writeUInt16LE(record.blob.length, offset + 2);
+				record.blob.copy(buffer, offset + 4);
+				offset += 4 + record.blob.length;
+			}
+			this.#wsConnection.send(buffer);
+			packetIndex = groupEnd;
+		}
 	}
 	
 	echoId() 
 	{
+		this.#flushMDataPackets();
 		let buffer = new BufferBuilder();
 		buffer.addUint8Array([PacketType.id]);
-		buffer.addUint32Array([this.connectionId]);
+		const accountId = this.accountId ? BigInt(this.accountId) : BigInt(this.connectionId);
+		buffer.addUint64Array([accountId]);
 		this.ws.send(buffer.get());
 	}
 
@@ -101,11 +239,14 @@ class MClient {
 	}
 
 	sendDisconnectPacket(client) {
+		this.#flushMDataPackets();
 		let buffer = new BufferBuilder();
 		buffer.addUint8Array([PacketType.disconnect]);
-		buffer.addUint32Array([client.connectionId]);
+		const accountId = client.accountId ? BigInt(client.accountId) : BigInt(0);
+		buffer.addUint64Array([accountId]);
+		buffer.addUint32Array([this.#mapId]);
 		this.ws.send(buffer.get());
-		LogHelper.log(`Outgoing disconnect: client ${this.connectionId}, data: ${buffer.get().toString("hex")}`)
+		LogHelper.log(`Outgoing disconnect: client ${this.connectionId}, accountId=${accountId}, data: ${buffer.get().toString("hex")}`)
 	}
 }
 

@@ -1,34 +1,365 @@
 const WebSocket = require('ws');
 const fs = require('fs');
+const http = require('http');
+const https = require('https');
+const path = require('path');
+const express = require('express');
+const cookieParser = require('cookie-parser');
 const MClient = require("../client/mclient");
 const LogHelper = require("../loghelper");
 const MData = require('../multplayerdata/mdata');
 const GameServer = require('./gameserver');
 const conf = require('../conf/conf');
-const https = require('https');
+const authRoutes = require('./auth-routes');
+const createFriendsRouter = require('./friends-routes');
+const { validateSession } = require('./database');
+const { saveCapture, getCaptures, deleteCapture } = require('./database');
+const { optionalAuth } = require('./auth-routes');
+const { loadEmojis } = require("./emojis-load.js");
+const {
+	getCustomCharsets,
+} = require('./custom-charsets');
+const selectGamePage = require('./game-page');
+const { createFrameCaptureRouter } = require('./frame-captures');
 
 class MainServer {
 	gameservers;
 	#clients;
 	#host;
 	mdata;
+	#frontendPath;
+	#frameBufferUploadDir;
+	#gameNames;
+	#app;
+	#emojisDir;
+	#emojisIndex;
 	constructor (hostArgs) {
-		if(hostArgs.https) 
-		{
-			const cert = fs.readFileSync(hostArgs.https.certpath);
-			const key = fs.readFileSync(hostArgs.https.keypath);
-			const httpsServer = https.createServer({cert, key}).listen(hostArgs.port);
-			this.#host = new WebSocket.Server({server: httpsServer});
-		} 
-		else 
-		{
-			this.#host = new WebSocket.Server({port: hostArgs.port});
-		}
-		this.#host.on('connection', (client, request)=>this.onConnect(client, request));
 		this.#clients = {};
 		this.gameservers = {};
 		this.mdata = new MData();
+		this.#frontendPath = this.#resolveFrontendPath(hostArgs);
+		this.#frameBufferUploadDir = path.resolve(hostArgs.frameBufferUploadDir);
+		this.#emojisDir = path.resolve(hostArgs.emojisDir);
+		this.#gameNames = new Set();
+		this.#refreshGameList();
+		this.#app = this.#buildExpressApp(hostArgs);
+
+		if(hostArgs.https)
+		{
+			const cert = fs.readFileSync(hostArgs.https.certpath);
+			const key = fs.readFileSync(hostArgs.https.keypath);
+			const httpsServer = https.createServer({cert, key}, this.#app).listen(hostArgs.port);
+			this.#host = new WebSocket.Server({server: httpsServer});
+		}
+		else
+		{
+			const httpServer = http.createServer(this.#app).listen(hostArgs.port);
+			this.#host = new WebSocket.Server({server: httpServer});
+		}
+
+		this.#emojisIndex = loadEmojis(this.#emojisDir);
+
+		this.#host.on('connection', (client, request)=>this.onConnect(client, request));
 		LogHelper.log(`Running server at port ${hostArgs.port}`)
+		LogHelper.log(`Serving frontend from ${this.#frontendPath}`)
+	}
+
+	#resolveFrontendPath(hostArgs) {
+		if (hostArgs.frontendPath) {
+			return path.resolve(hostArgs.frontendPath);
+		}
+		return path.resolve(__dirname, '../../frontend');
+	}
+
+	#refreshGameList() {
+		const gamesDir = path.join(this.#frontendPath, 'games');
+		const names = new Set();
+		try {
+			if (fs.existsSync(gamesDir)) {
+				for (const entry of fs.readdirSync(gamesDir, { withFileTypes: true })) {
+					if (entry.isDirectory()) {
+						names.add(entry.name);
+					}
+				}
+			}
+		} catch (e) {
+			LogHelper.warn(`Could not read games directory: ${e.message}`);
+		}
+		this.#gameNames = names;
+	}
+
+	#isValidGame(name) {
+		if (!name) return false;
+		// Re-scan on cache miss so newly added games are picked up dynamically.
+		if (!this.#gameNames.has(name)) {
+			this.#refreshGameList();
+		}
+		return this.#gameNames.has(name);
+	}
+
+	getTotalPlayers() {
+		let count = 0;
+		for(let name in this.gameservers) {
+			count += this.gameservers[name].clientsCount;
+		}
+		return count;
+	}
+
+	getGamePlayerCounts() {
+		let counts = {};
+		for(let name in this.gameservers) {
+			counts[name] = this.gameservers[name].clientsCount;
+		}
+		return counts;
+	}
+
+	getOnlineAccountIds() {
+		const ids = new Set();
+		for(let name in this.gameservers) {
+			const clients = this.gameservers[name].clients;
+			for(let cid in clients) {
+				const accountId = clients[cid].accountId;
+				if(accountId) ids.add(String(accountId));
+			}
+		}
+		return ids;
+	}
+
+	#buildExpressApp(hostArgs) {
+		const app = express();
+		// Behind a reverse proxy, the limits on uploads need the address of the player and not of the
+		// proxy: set trustProxy to the number of proxies in front of the server (or true)
+		if (hostArgs.trustProxy) {
+			app.set('trust proxy', hostArgs.trustProxy);
+		}
+		app.use(cookieParser());
+		app.use(express.json());
+		app.use('/api', authRoutes);
+		app.use('/api', createFriendsRouter(this));
+
+		app.get('/api/players', (req, res) => {
+			const game = req.query.game;
+			let response = {
+				total: this.getTotalPlayers()
+			};
+			if(game) {
+				const gs = this.gameservers[game];
+				response.game = game;
+				response.count = gs ? gs.clientsCount : 0;
+			} else {
+				response.games = this.getGamePlayerCounts();
+			}
+			res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+			res.set('Pragma', 'no-cache');
+			res.set('Expires', '0');
+			res.json(response);
+		});
+
+		// Frame captures (screenshots): upload and download, see frame-captures.js
+		app.use(createFrameCaptureRouter({
+			uploadDir: this.#frameBufferUploadDir,
+			isValidGame: (name) => this.#isValidGame(name),
+			authMiddleware: optionalAuth,
+			logger: LogHelper,
+			saveCapture: (accountId, gameId, captureId) => saveCapture(accountId, gameId, captureId),
+			limits: {
+				uploadsPerMinute: hostArgs.frameBufferUploadsPerMinute,
+				bytesPerHour: hostArgs.frameBufferBytesPerHour,
+				maxTotalBytes: hostArgs.frameBufferMaxTotalBytes,
+			},
+		}));
+
+		// Saved capture references for the current account within a game.
+		app.get('/api/captures', optionalAuth, (req, res) => {
+			const gameId = req.query.game;
+			if (typeof gameId !== 'string' || !this.#isValidGame(gameId)) {
+				return res.status(400).json({ error: 'Game ID required' });
+			}
+			if (!req.auth?.accountId) {
+				res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+				return res.json({ game: gameId, captures: [] });
+			}
+
+			const captures = getCaptures(req.auth.accountId, gameId);
+			res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+			res.set('Pragma', 'no-cache');
+			res.set('Expires', '0');
+			res.json({ game: gameId, captures });
+		});
+
+		app.post('/api/captures/:captureId', optionalAuth, (req, res) => {
+			const gameId = req.query.game;
+			if (typeof gameId !== 'string' || !this.#isValidGame(gameId)) {
+				return res.status(400).json({ error: 'Game ID required' });
+			}
+			if (!req.auth?.accountId) {
+				return res.status(401).json({ error: 'Authentication required' });
+			}
+
+			const captureId = req.params.captureId;
+			if (!/^[A-Za-z0-9]{14}$/.test(captureId)) {
+				return res.status(400).json({ error: 'Invalid capture ID' });
+			}
+
+			const baseUploadDir = this.#frameBufferUploadDir;
+			const filepath = path.join(baseUploadDir, gameId, `${captureId}.bin`);
+			if (path.relative(baseUploadDir, filepath).startsWith('..') || !fs.existsSync(filepath)) {
+				return res.status(404).json({ error: 'Capture not found' });
+			}
+
+			let capture;
+			try {
+				capture = saveCapture(req.auth.accountId, gameId, captureId);
+			} catch (saveError) {
+				LogHelper.warn(`Failed to save capture reference: ${saveError.message}`);
+				res.status(500).json({ error: 'Failed to save capture reference', message: saveError.message });
+				return;
+			}
+			res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+			res.json({ success: true, capture });
+		});
+
+		app.delete('/api/captures/:captureId', optionalAuth, (req, res) => {
+			const gameId = req.query.game;
+			if (typeof gameId !== 'string' || !this.#isValidGame(gameId)) {
+				return res.status(400).json({ error: 'Game ID required' });
+			}
+			if (!req.auth?.accountId) {
+				return res.status(401).json({ error: 'Authentication required' });
+			}
+
+			const captureId = req.params.captureId;
+			if (!/^[A-Za-z0-9]{14}$/.test(captureId)) {
+				return res.status(400).json({ error: 'Invalid capture ID' });
+			}
+
+			const removed = deleteCapture(req.auth.accountId, captureId, gameId);
+			res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+			res.json({ success: removed });
+		});
+
+		app.get('/api/emoji/index', (req, res) => {
+			res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+			res.set('Pragma', 'no-cache');
+			res.set('Expires', '0');
+			res.json(this.#emojisIndex);
+		});
+
+		app.get('/api/players/list', (req, res) => {
+			const game = req.query.game;
+			const scope = req.query.scope === 'map' ? 'map' : 'game';
+			const mapId = req.query.mapId !== undefined ? Number(req.query.mapId) : null;
+			let players = [];
+			if(game) {
+				const gs = this.gameservers[game];
+				if(gs) {
+					if(scope === 'map') {
+						// Map scope without a valid map id has no players.
+						if(mapId !== null && Number.isFinite(mapId)) {
+							players = gs.getMapPlayerList(mapId);
+						}
+					} else {
+						players = gs.getPlayerList();
+					}
+				}
+			}
+			res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+			res.set('Pragma', 'no-cache');
+			res.set('Expires', '0');
+			res.json({ scope, game: game || null, mapId: scope === 'map' ? mapId : null, players });
+		});
+
+		app.get('/api/friends', (req, res) => {
+			res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+			res.set('Pragma', 'no-cache');
+			res.set('Expires', '0');
+			res.json({ friends: [] });
+		});
+
+		app.get('/games/:gameId/index.json', (req, res, next) => {
+			const gameId = req.params.gameId;
+			if (!this.#isValidGame(gameId)) return next();
+
+			const indexPath = path.join(this.#frontendPath, 'games', gameId, 'index.json');
+			fs.readFile(indexPath, 'utf8', (readError, contents) => {
+				if (readError) {
+					if (readError.code === 'ENOENT') return next();
+					LogHelper.warn(`Could not read game index for ${gameId}: ${readError.message}`);
+					return res.status(500).type('text/plain').send('Could not read game index');
+				}
+
+				let gameIndex;
+				try {
+					gameIndex = JSON.parse(contents);
+				} catch (parseError) {
+					LogHelper.warn(`Could not parse game index for ${gameId}: ${parseError.message}`);
+					return res.status(500).type('text/plain').send('Could not parse game index');
+				}
+
+				try {
+					const customCharsets = getCustomCharsets(
+						path.join(this.#frontendPath, 'CustomCharSets')
+					);
+					Object.assign(gameIndex.cache.charset, customCharsets);
+				} catch (error) {
+					LogHelper.warn(`Could not add custom charsets to game ${gameId}: ${error.message}`);
+					return res.status(500).type('text/plain').send('Could not process game index');
+				}
+
+				res.json(gameIndex);
+			});
+		});
+
+		app.get('/games/:gameId/CharSet/:filename', (req, res, next) => {
+			const gameId = req.params.gameId;
+			if (!this.#isValidGame(gameId)) return next();
+
+			const filename = req.params.filename;
+			if (path.basename(filename) !== filename || filename.includes('\\')) return next();
+			const gameCharsetPath = path.join(this.#frontendPath, 'games', gameId, 'CharSet', filename);
+			try {
+				if (fs.statSync(gameCharsetPath).isFile()) return next();
+			} catch (error) {
+				if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') {
+					LogHelper.warn(`Could not check game charset ${gameId}/${filename}: ${error.message}`);
+					return res.status(500).type('text/plain').send('Could not read game charset');
+				}
+			}
+
+			res.sendFile(path.join(this.#frontendPath, `CustomCharSets/${req.params.filename}`));
+		});
+
+		// Account info page: /account (own) and /account/<id> (public profile)
+		app.get(['/account', '/account/'], (req, res) => {
+			res.sendFile(path.join(this.#frontendPath, 'account.html'));
+		});
+		app.get('/account/:id', (req, res) => {
+			res.sendFile(path.join(this.#frontendPath, 'account.html'));
+		});
+
+		// Dedicated game page: /<game>/ or /<game>
+		app.get(/^\/([^/]+)\/?$/, (req, res, next) => {
+			const gameName = decodeURIComponent(req.params[0]);
+			// Let express.static handle real files (e.g. /easyrpg-player.html).
+			if (path.extname(gameName)) {
+				return next();
+			}
+			if (this.#isValidGame(gameName)) {
+				res.vary('User-Agent');
+				res.vary('Sec-CH-UA-Mobile');
+				const page = selectGamePage(
+					req.get('user-agent'),
+					req.get('sec-ch-ua-mobile')
+				);
+				return res.sendFile(path.join(this.#frontendPath, page));
+			}
+			res.status(404).type('text/plain').send('Game not found');
+		});
+
+		// Static files: express.static handles index.html at / and everything else.
+		app.use(express.static(this.#frontendPath));
+
+		return app;
 	}
 
 	getGameServer(name) {
@@ -50,6 +381,10 @@ class MainServer {
 	onMessage(client, req) {
 		let data = req.data;
 		if(typeof data === "string") return;
+		if (!Buffer.isBuffer(data) || data.length === 0) {
+			LogHelper.warn(`Client ${client.connectionId} sent an empty or invalid packet`);
+			return;
+		}
 		let type = data.readUint8(0);
 		switch(type) {
 			case 0:
@@ -69,7 +404,7 @@ class MainServer {
 	onMapPacket(client, data) {
 		if(data.length == 3) {
 			let mapId = data.readUInt16LE(1);
-			if(!client.map || (client.map.id != mapId)) 
+			if(!client.map || (client.map.id != mapId))
 			    client.map = client.game.getMap(mapId);
 			else
 			    LogHelper.warn("Client tries to join the same map that it is already in");
