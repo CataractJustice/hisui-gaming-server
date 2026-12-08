@@ -58,7 +58,6 @@ class MainServer {
 		}
 
 		this.#emojisIndex = loadEmojis(this.#emojisDir);
-		console.log(this.#emojisIndex);
 
 		this.#host.on('connection', (client, request)=>this.onConnect(client, request));
 		LogHelper.log(`Running server at port ${hostArgs.port}`)
